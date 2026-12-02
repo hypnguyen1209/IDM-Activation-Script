@@ -20,12 +20,12 @@ use native_windows_gui as nwg;
 
 use nwg::NativeUi;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::{ShellExecuteW, IsUserAnAdmin};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNORMAL};
 
 // ══════════════════════════════════════════════════════════════════════════════
 //  Raw FFI (undocumented / not in windows-rs)
@@ -621,9 +621,9 @@ fn register_idm(st: &AppState) {
 }
 
 fn download_files(idm_path: &Path) -> bool {
-    let sr = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let td = format!("{sr}\\Temp");
-    let fp = format!("{td}\\temp.png");
+    // always user %TEMP%: IDMan.exe (asInvoker) can't write C:\Windows\Temp even when we can
+    let writable = std::env::var("TEMP").unwrap_or_else(|_| r"C:\Windows\Temp".into());
+    let fp = format!("{writable}\\temp.png");
     let links = [
         "https://www.internetdownloadmanager.com/images/idm_box_min.png",
         "https://www.internetdownloadmanager.com/register/IDMlib/images/idman_logos.png",
@@ -632,16 +632,41 @@ fn download_files(idm_path: &Path) -> bool {
     let mut found = false;
     for link in &links {
         let _ = std::fs::remove_file(&fp);
-        let _ = Command::new(idm_path).args(["/n", "/d", link, "/p", &td, "/f", "temp.png"]).spawn();
-        for _ in 0..20 { std::thread::sleep(Duration::from_secs(1)); if Path::new(&fp).exists() { found = true; break; } }
-        if found { break; }
+        // /q: IDMan exits when done; no official flag hides the progress dialog, so hide its windows while polling
+        let _ = Command::new(idm_path).args(["/n", "/q", "/d", link, "/p", &writable, "/f", "temp.png"]).spawn();
+        for _ in 0..400 { // 400 x 50ms = 20s budget; keep hiding: IDM writes the file early but keeps the dialog open
+            std::thread::sleep(Duration::from_millis(50));
+            hide_idm_windows();
+            if Path::new(&fp).exists() { found = true; }
+            if found && find_process("IDMan.exe").is_empty() { break; } // /q: IDMan exits when finished
+        }
     }
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(1));
     if is_idm_running() { kill_idm(); }
     let _ = std::fs::remove_file(&fp);
     found
 }
 
+fn hide_idm_windows() {
+    // match by window title: the spawned download dialog is titled "temp.png" (our forced filename).
+    // PID matching is unreliable in the first ~100ms because IDMan re-spawns/IPC between processes.
+    unsafe { let _ = EnumWindows(Some(hide_enum_proc), LPARAM(0)); }
+}
+
+unsafe extern "system" fn hide_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let _ = lparam;
+    let mut buf = [0u16; 64];
+    unsafe {
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n > 0 {
+            let wt = from_wide(&buf[..n as usize]);
+            if wt.eq_ignore_ascii_case("temp.png") && IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+    BOOL(1)
+}
 fn backup_clsid(st: &AppState) {
     let ts = Local::now().format("%Y%m%d-%H%M%S%3f").to_string();
     let sr = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -652,7 +677,8 @@ fn backup_clsid(st: &AppState) {
 fn op_activate(st: &AppState, freeze: bool) -> Result<String, String> {
     if !st.idm_path.exists() { return Err("IDM [Internet Download Manager] is not installed.\n\nDownload it from internetdownloadmanager.com".into()); }
     if !check_internet() { return Err("Unable to connect to internetdownloadmanager.com.\n\nCheck your internet connection.".into()); }
-    if is_idm_running() { kill_idm(); }
+    let was_running = is_idm_running();
+    if was_running { kill_idm(); }
     backup_clsid(st);
     delete_queue(st);
     add_key(st);
@@ -660,6 +686,7 @@ fn op_activate(st: &AppState, freeze: bool) -> Result<String, String> {
     if !freeze { register_idm(st); }
     if !download_files(&st.idm_path) { return Err("Unable to download files with IDM.\n\nCheck IDM installation.".into()); }
     regscan(st, true, false, false);
+    if was_running { let _ = Command::new(&st.idm_path).spawn(); } // IDM was open before: restore it
     if freeze { Ok("IDM 30 days trial period has been freezed for lifetime!".into()) }
     else { Ok("IDM Activation completed!\n\nIf fake serial screen appears, use Freeze Trial instead.".into()) }
 }
@@ -854,6 +881,11 @@ impl IasApp {
 // ══════════════════════════════════════════════════════════════════════════════
 
 fn main() {
+    match run_headless() {
+        2 => {} // no args -> GUI
+        code => std::process::exit(code),
+    }
+
     if !is_admin() {
         elevate();
         return;
@@ -864,4 +896,74 @@ fn main() {
     let _app = IasApp::build_ui(Default::default()).expect("Failed to build UI");
 
     nwg::dispatch_thread_events();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  Headless mode — "ias-rs.exe /act" for Task Scheduler (logs to C:\Windows\Temp\ias-rs.log)
+// ══════════════════════════════════════════════════════════════════════════════
+
+const TASK_NAME: &str = r"IAS-RS Daily Activation";
+
+fn log(msg: &str) {
+    let sr = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let line = format!("{} {msg}\n", Local::now().format("%Y-%m-%d %H:%M:%S"));
+    let sys = format!("{sr}\\Temp\\ias-rs.log");
+    if std::fs::write(&sys, &line).is_err() {
+        // non-elevated /act can't write C:\Windows\Temp; fall back to the user's %TEMP%
+        if let Ok(t) = std::env::var("TEMP") { let _ = std::fs::write(format!("{t}\\ias-rs.log"), line); }
+    }
+}
+
+fn headless_activate() -> i32 {
+    init_dyn_api();
+    let arch = get_arch();
+    let sid = match get_user_sid() { Ok(s) => s, Err(e) => { log(&format!("[ERR] {e}")); return 1; } };
+    if !reg_key_exists(HKEY_USERS, &format!("{sid}\\Software")) { log(&format!("[ERR] SID {sid} not found")); return 1; }
+    let clsid = match arch { Arch::X86 => "Software\\Classes\\CLSID", _ => "Software\\Classes\\Wow6432Node\\CLSID" };
+    let st = AppState {
+        sid: sid.clone(),
+        hkcu_sync: check_hkcu_sync(&sid),
+        arch,
+        clsid: clsid.to_string(),
+        clsid2: format!("{sid}\\{clsid}"), // same mapping the GUI uses; regscan skips it when hkcu_sync
+        hklm_idm: match arch { Arch::X86 => "Software\\Internet Download Manager".into(), _ => "SOFTWARE\\Wow6432Node\\Internet Download Manager".into() },
+        idm_path: find_idm(arch, &sid),
+    };
+    match op_activate(&st, false) {
+        Ok(_) => { log("[OK] activate re-applied"); 0 }
+        Err(e) => { log(&format!("[ERR] {e}")); 1 }
+    }
+}
+
+fn run_headless() -> i32 {
+    unsafe { let _ = windows::Win32::System::Console::AttachConsole(u32::MAX); } // show stdout/stderr when launched from a console
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("/act") => headless_activate(),
+        Some("/task") => {
+            let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => { eprintln!("current_exe failed"); return 1; } };
+            // user-level task: no UAC at registration or at run; StartWhenAvailable catches a missed 12:00
+            let script = format!(
+                "Register-ScheduledTask -TaskName '{TASK_NAME}' -Force \
+                 -Trigger (New-ScheduledTaskTrigger -Daily -At '12:00') \
+                 -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) \
+                 -Action (New-ScheduledTaskAction -Execute '{}' -Argument '/act')",
+                exe.display()
+            );
+            match Command::new("powershell").args(["-NoProfile", "-Command", &script]).output() {
+                Ok(o) if o.status.success() => { println!("Task '{TASK_NAME}' created: runs daily at 12:00 (user level, no UAC)."); 0 }
+                Ok(o) => { eprintln!("Register-ScheduledTask failed: {}", String::from_utf8_lossy(&o.stderr)); 1 }
+                Err(e) => { eprintln!("powershell failed: {e}"); 1 }
+            }
+        }
+        Some("/untask") => {
+            let out = Command::new("schtasks").args(["/Delete", "/TN", TASK_NAME, "/F"]).output();
+            match out {
+                Ok(_) => { println!("Task '{TASK_NAME}' deleted."); 0 }
+                Err(e) => { eprintln!("schtasks failed: {e}"); 1 }
+            }
+        }
+        Some(a) => { eprintln!("Unknown argument: {a}\nUsage: /act | /task | /untask"); 1 }
+        None => 2, // no args -> launch GUI
+    }
 }

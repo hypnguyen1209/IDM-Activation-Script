@@ -12,6 +12,17 @@ A lightweight native Windows tool to activate and manage the trial of [Internet 
 2. Run `ias-rs.exe` as Administrator
 3. Click **Freeze Trial** (recommended) or **Activate**
 
+## Scheduled re-activation (headless, no UAC)
+
+IDM 6.42b3+ periodically re-checks the serial and re-arms its nag through freshly generated registry keys. Register a daily Task Scheduler job (runs at 12:00, also fires if the PC was off at that time):
+
+```text
+ias-rs.exe /task     register the daily job (runs "ias-rs.exe /act" headless)
+ias-rs.exe /untask   remove it
+```
+
+`/act` re-locks the new IDM CLSID keys and re-applies the registration without any UAC prompt; it logs one line to `%TEMP%\ias-rs.log`. Use the GUI **Activate** once (elevated) for the initial full activation.
+
 ## License
 
 MIT
