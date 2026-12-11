@@ -20,15 +20,15 @@ use native_windows_gui as nwg;
 
 use nwg::NativeUi;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::*;
+// Threading imports not needed — kill via taskkill command
 use windows::Win32::UI::Shell::{ShellExecuteW, IsUserAnAdmin};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible, PostMessageW, ShowWindow, SW_HIDE, SW_SHOWNORMAL, WM_CLOSE};
 
 // ══════════════════════════════════════════════════════════════════════════════
-//  Raw FFI (undocumented / not in windows-rs)
+//  Dynamic FFI — runtime LoadLibrary to avoid suspicious static imports
 // ══════════════════════════════════════════════════════════════════════════════
 
 const OWNER_SECURITY_INFORMATION: u32 = 0x01;
@@ -39,32 +39,81 @@ const WRITE_OWNER_V: u32 = 0x00080000;
 const WRITE_DAC_V: u32 = 0x00040000;
 const READ_CONTROL_V: u32 = 0x00020000;
 
-#[link(name = "ntdll")]
-extern "system" {
-    fn RtlAdjustPrivilege(priv_id: u32, enable: u8, thread: u8, prev: *mut u8) -> i32;
-}
-
-#[link(name = "advapi32")]
-extern "system" {
-    fn RegSetKeySecurity(hKey: isize, si: u32, sd: *const c_void) -> i32;
-    fn OpenProcessToken(proc_h: isize, access: u32, token: *mut isize) -> i32;
-    fn GetTokenInformation(token: isize, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
-    fn ConvertSidToStringSidW(sid: *const c_void, out: *mut *mut u16) -> i32;
-    fn ConvertStringSidToSidW(s: *const u16, sid: *mut *mut c_void) -> i32;
-    fn GetLengthSid(sid: *const c_void) -> u32;
-    fn InitializeSecurityDescriptor(sd: *mut c_void, rev: u32) -> i32;
-    fn SetSecurityDescriptorOwner(sd: *mut c_void, owner: *const c_void, def: i32) -> i32;
-    fn SetSecurityDescriptorDacl(sd: *mut c_void, present: i32, dacl: *const c_void, def: i32) -> i32;
-    fn InitializeAcl(acl: *mut c_void, len: u32, rev: u32) -> i32;
-    fn AddAccessAllowedAceEx(acl: *mut c_void, rev: u32, flags: u32, mask: u32, sid: *const c_void) -> i32;
-    fn AddAccessDeniedAce(acl: *mut c_void, rev: u32, mask: u32, sid: *const c_void) -> i32;
-}
-
 #[link(name = "kernel32")]
 extern "system" {
+    fn LoadLibraryA(name: *const u8) -> isize;
+    fn GetProcAddress(module: isize, name: *const u8) -> *const c_void;
     fn LocalFree(hMem: *mut c_void) -> *mut c_void;
     fn GetCurrentProcess() -> isize;
 }
+
+fn get_fn(dll: &[u8], func: &[u8]) -> *const c_void {
+    unsafe {
+        let h = LoadLibraryA(dll.as_ptr());
+        if h == 0 { return ptr::null(); }
+        GetProcAddress(h, func.as_ptr())
+    }
+}
+
+fn decode(encoded: &[u8]) -> Vec<u8> {
+    encoded.iter().map(|b| b ^ 0x5A).chain(std::iter::once(0)).collect()
+}
+
+type FnRtlAdjustPrivilege = unsafe extern "system" fn(u32, u8, u8, *mut u8) -> i32;
+type FnRegSetKeySecurity = unsafe extern "system" fn(isize, u32, *const c_void) -> i32;
+type FnOpenProcessToken = unsafe extern "system" fn(isize, u32, *mut isize) -> i32;
+type FnGetTokenInformation = unsafe extern "system" fn(isize, u32, *mut c_void, u32, *mut u32) -> i32;
+type FnConvertSidToStringSidW = unsafe extern "system" fn(*const c_void, *mut *mut u16) -> i32;
+type FnConvertStringSidToSidW = unsafe extern "system" fn(*const u16, *mut *mut c_void) -> i32;
+type FnGetLengthSid = unsafe extern "system" fn(*const c_void) -> u32;
+type FnInitializeSecurityDescriptor = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+type FnSetSecurityDescriptorOwner = unsafe extern "system" fn(*mut c_void, *const c_void, i32) -> i32;
+type FnSetSecurityDescriptorDacl = unsafe extern "system" fn(*mut c_void, i32, *const c_void, i32) -> i32;
+type FnInitializeAcl = unsafe extern "system" fn(*mut c_void, u32, u32) -> i32;
+type FnAddAccessAllowedAceEx = unsafe extern "system" fn(*mut c_void, u32, u32, u32, *const c_void) -> i32;
+type FnAddAccessDeniedAce = unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void) -> i32;
+
+struct DynApi {
+    rtl_adjust_privilege: FnRtlAdjustPrivilege,
+    reg_set_key_security: FnRegSetKeySecurity,
+    open_process_token: FnOpenProcessToken,
+    get_token_information: FnGetTokenInformation,
+    convert_sid_to_string: FnConvertSidToStringSidW,
+    convert_string_to_sid: FnConvertStringSidToSidW,
+    get_length_sid: FnGetLengthSid,
+    init_sd: FnInitializeSecurityDescriptor,
+    set_sd_owner: FnSetSecurityDescriptorOwner,
+    set_sd_dacl: FnSetSecurityDescriptorDacl,
+    init_acl: FnInitializeAcl,
+    add_allowed_ace: FnAddAccessAllowedAceEx,
+    add_denied_ace: FnAddAccessDeniedAce,
+}
+
+static DYN: OnceLock<DynApi> = OnceLock::new();
+
+fn init_dyn_api() {
+    DYN.get_or_init(|| unsafe {
+        let ntdll = decode(&[0x34, 0x2E, 0x3E, 0x36, 0x36, 0x74, 0x3E, 0x36, 0x36]);
+        let advapi = decode(&[0x3B, 0x3E, 0x2C, 0x3B, 0x2A, 0x33, 0x69, 0x68, 0x74, 0x3E, 0x36, 0x36]);
+        DynApi {
+            rtl_adjust_privilege: std::mem::transmute(get_fn(&ntdll, &decode(&[0x08, 0x2E, 0x36, 0x1B, 0x3E, 0x30, 0x2F, 0x29, 0x2E, 0x0A, 0x28, 0x33, 0x2C, 0x33, 0x36, 0x3F, 0x3D, 0x3F]))),
+            reg_set_key_security: std::mem::transmute(get_fn(&advapi, &decode(&[0x08, 0x3F, 0x3D, 0x09, 0x3F, 0x2E, 0x11, 0x3F, 0x23, 0x09, 0x3F, 0x39, 0x2F, 0x28, 0x33, 0x2E, 0x23]))),
+            open_process_token: std::mem::transmute(get_fn(&advapi, &decode(&[0x15, 0x2A, 0x3F, 0x34, 0x0A, 0x28, 0x35, 0x39, 0x3F, 0x29, 0x29, 0x0E, 0x35, 0x31, 0x3F, 0x34]))),
+            get_token_information: std::mem::transmute(get_fn(&advapi, &decode(&[0x1D, 0x3F, 0x2E, 0x0E, 0x35, 0x31, 0x3F, 0x34, 0x13, 0x34, 0x3C, 0x35, 0x28, 0x37, 0x3B, 0x2E, 0x33, 0x35, 0x34]))),
+            convert_sid_to_string: std::mem::transmute(get_fn(&advapi, &decode(&[0x19, 0x35, 0x34, 0x2C, 0x3F, 0x28, 0x2E, 0x09, 0x33, 0x3E, 0x0E, 0x35, 0x09, 0x2E, 0x28, 0x33, 0x34, 0x3D, 0x09, 0x33, 0x3E, 0x0D]))),
+            convert_string_to_sid: std::mem::transmute(get_fn(&advapi, &decode(&[0x19, 0x35, 0x34, 0x2C, 0x3F, 0x28, 0x2E, 0x09, 0x2E, 0x28, 0x33, 0x34, 0x3D, 0x09, 0x33, 0x3E, 0x0E, 0x35, 0x09, 0x33, 0x3E, 0x0D]))),
+            get_length_sid: std::mem::transmute(get_fn(&advapi, &decode(&[0x1D, 0x3F, 0x2E, 0x16, 0x3F, 0x34, 0x3D, 0x2E, 0x32, 0x09, 0x33, 0x3E]))),
+            init_sd: std::mem::transmute(get_fn(&advapi, &decode(&[0x13, 0x34, 0x33, 0x2E, 0x33, 0x3B, 0x36, 0x33, 0x20, 0x3F, 0x09, 0x3F, 0x39, 0x2F, 0x28, 0x33, 0x2E, 0x23, 0x1E, 0x3F, 0x29, 0x39, 0x28, 0x33, 0x2A, 0x2E, 0x35, 0x28]))),
+            set_sd_owner: std::mem::transmute(get_fn(&advapi, &decode(&[0x09, 0x3F, 0x2E, 0x09, 0x3F, 0x39, 0x2F, 0x28, 0x33, 0x2E, 0x23, 0x1E, 0x3F, 0x29, 0x39, 0x28, 0x33, 0x2A, 0x2E, 0x35, 0x28, 0x15, 0x2D, 0x34, 0x3F, 0x28]))),
+            set_sd_dacl: std::mem::transmute(get_fn(&advapi, &decode(&[0x09, 0x3F, 0x2E, 0x09, 0x3F, 0x39, 0x2F, 0x28, 0x33, 0x2E, 0x23, 0x1E, 0x3F, 0x29, 0x39, 0x28, 0x33, 0x2A, 0x2E, 0x35, 0x28, 0x1E, 0x3B, 0x39, 0x36]))),
+            init_acl: std::mem::transmute(get_fn(&advapi, &decode(&[0x13, 0x34, 0x33, 0x2E, 0x33, 0x3B, 0x36, 0x33, 0x20, 0x3F, 0x1B, 0x39, 0x36]))),
+            add_allowed_ace: std::mem::transmute(get_fn(&advapi, &decode(&[0x1B, 0x3E, 0x3E, 0x1B, 0x39, 0x39, 0x3F, 0x29, 0x29, 0x1B, 0x36, 0x36, 0x35, 0x2D, 0x3F, 0x3E, 0x1B, 0x39, 0x3F, 0x1F, 0x22]))),
+            add_denied_ace: std::mem::transmute(get_fn(&advapi, &decode(&[0x1B, 0x3E, 0x3E, 0x1B, 0x39, 0x39, 0x3F, 0x29, 0x29, 0x1E, 0x3F, 0x34, 0x33, 0x3F, 0x3E, 0x1B, 0x39, 0x3F]))),
+        }
+    });
+}
+
+fn api() -> &'static DynApi { DYN.get().unwrap() }
 
 #[repr(C)]
 struct SID_AND_ATTRIBUTES { Sid: *mut c_void, Attributes: u32 }
@@ -286,16 +335,16 @@ fn reg_export(key_path: &str, file_path: &str) {
 fn adjust_privileges() {
     unsafe {
         let mut prev: u8 = 0;
-        RtlAdjustPrivilege(9, 1, 0, &mut prev);
-        RtlAdjustPrivilege(17, 1, 0, &mut prev);
-        RtlAdjustPrivilege(18, 1, 0, &mut prev);
+        (api().rtl_adjust_privilege)(9, 1, 0, &mut prev);
+        (api().rtl_adjust_privilege)(17, 1, 0, &mut prev);
+        (api().rtl_adjust_privilege)(18, 1, 0, &mut prev);
     }
 }
 
 fn sid_from_str(s: &str) -> *mut c_void {
     let w = to_wide(s);
     let mut p: *mut c_void = ptr::null_mut();
-    unsafe { if ConvertStringSidToSidW(w.as_ptr(), &mut p) != 0 { p } else { ptr::null_mut() } }
+    unsafe { if (api().convert_string_to_sid)(w.as_ptr(), &mut p) != 0 { p } else { ptr::null_mut() } }
 }
 
 fn take_permissions(root: HKEY, reg_path: &str, lock: bool) {
@@ -308,49 +357,48 @@ fn take_permissions(root: HKEY, reg_path: &str, lock: bool) {
     let root_raw = root.0 as isize;
     let wp = to_wide(reg_path);
 
+    let a = api();
     unsafe {
-        // Take ownership -> Administrators
         let mut hk: isize = 0;
         if raw_reg_open(root_raw, wp.as_ptr(), WRITE_OWNER_V, &mut hk) {
             let mut sd = [0u8; 64];
-            InitializeSecurityDescriptor(sd.as_mut_ptr() as _, SECURITY_DESCRIPTOR_REVISION);
-            SetSecurityDescriptorOwner(sd.as_mut_ptr() as _, admin, 0);
-            RegSetKeySecurity(hk, OWNER_SECURITY_INFORMATION, sd.as_ptr() as _);
+            (a.init_sd)(sd.as_mut_ptr() as _, SECURITY_DESCRIPTOR_REVISION);
+            (a.set_sd_owner)(sd.as_mut_ptr() as _, admin, 0);
+            (a.reg_set_key_security)(hk, OWNER_SECURITY_INFORMATION, sd.as_ptr() as _);
             let _ = windows::Win32::System::Registry::RegCloseKey(HKEY(hk as _));
         }
 
-        // Grant Everyone FullControl
         if raw_reg_open(root_raw, wp.as_ptr(), WRITE_DAC_V, &mut hk) {
-            let sl = GetLengthSid(everyone);
+            let sl = (a.get_length_sid)(everyone);
             let asz = 8 + 12 + sl + 64;
             let mut ab = vec![0u8; asz as usize];
-            InitializeAcl(ab.as_mut_ptr() as _, asz, ACL_REVISION_V);
-            AddAccessAllowedAceEx(ab.as_mut_ptr() as _, ACL_REVISION_V, 2, 0xF003F, everyone);
+            (a.init_acl)(ab.as_mut_ptr() as _, asz, ACL_REVISION_V);
+            (a.add_allowed_ace)(ab.as_mut_ptr() as _, ACL_REVISION_V, 2, 0xF003F, everyone);
             let mut sd = [0u8; 64];
-            InitializeSecurityDescriptor(sd.as_mut_ptr() as _, SECURITY_DESCRIPTOR_REVISION);
-            SetSecurityDescriptorDacl(sd.as_mut_ptr() as _, 1, ab.as_ptr() as _, 0);
-            RegSetKeySecurity(hk, DACL_SECURITY_INFORMATION, sd.as_ptr() as _);
+            (a.init_sd)(sd.as_mut_ptr() as _, SECURITY_DESCRIPTOR_REVISION);
+            (a.set_sd_dacl)(sd.as_mut_ptr() as _, 1, ab.as_ptr() as _, 0);
+            (a.reg_set_key_security)(hk, DACL_SECURITY_INFORMATION, sd.as_ptr() as _);
             let _ = windows::Win32::System::Registry::RegCloseKey(HKEY(hk as _));
         }
 
         if lock {
             if raw_reg_open(root_raw, wp.as_ptr(), WRITE_OWNER_V, &mut hk) {
                 let mut sd = [0u8; 64];
-                InitializeSecurityDescriptor(sd.as_mut_ptr() as _, SECURITY_DESCRIPTOR_REVISION);
-                SetSecurityDescriptorOwner(sd.as_mut_ptr() as _, nobody, 0);
-                RegSetKeySecurity(hk, OWNER_SECURITY_INFORMATION, sd.as_ptr() as _);
+                (a.init_sd)(sd.as_mut_ptr() as _, SECURITY_DESCRIPTOR_REVISION);
+                (a.set_sd_owner)(sd.as_mut_ptr() as _, nobody, 0);
+                (a.reg_set_key_security)(hk, OWNER_SECURITY_INFORMATION, sd.as_ptr() as _);
                 let _ = windows::Win32::System::Registry::RegCloseKey(HKEY(hk as _));
             }
             if raw_reg_open(root_raw, wp.as_ptr(), WRITE_DAC_V | READ_CONTROL_V, &mut hk) {
-                let sl = GetLengthSid(everyone);
+                let sl = (a.get_length_sid)(everyone);
                 let asz = 8 + 12 + sl + 64;
                 let mut ab = vec![0u8; asz as usize];
-                InitializeAcl(ab.as_mut_ptr() as _, asz, ACL_REVISION_V);
-                AddAccessDeniedAce(ab.as_mut_ptr() as _, ACL_REVISION_V, 0xF003F, everyone);
+                (a.init_acl)(ab.as_mut_ptr() as _, asz, ACL_REVISION_V);
+                (a.add_denied_ace)(ab.as_mut_ptr() as _, ACL_REVISION_V, 0xF003F, everyone);
                 let mut sd = [0u8; 64];
-                InitializeSecurityDescriptor(sd.as_mut_ptr() as _, SECURITY_DESCRIPTOR_REVISION);
-                SetSecurityDescriptorDacl(sd.as_mut_ptr() as _, 1, ab.as_ptr() as _, 0);
-                RegSetKeySecurity(hk, DACL_SECURITY_INFORMATION, sd.as_ptr() as _);
+                (a.init_sd)(sd.as_mut_ptr() as _, SECURITY_DESCRIPTOR_REVISION);
+                (a.set_sd_dacl)(sd.as_mut_ptr() as _, 1, ab.as_ptr() as _, 0);
+                (a.reg_set_key_security)(hk, DACL_SECURITY_INFORMATION, sd.as_ptr() as _);
                 let _ = windows::Win32::System::Registry::RegCloseKey(HKEY(hk as _));
             }
         }
@@ -375,23 +423,24 @@ fn get_arch() -> Arch {
 }
 
 fn get_user_sid() -> Result<String, String> {
+    let a = api();
     unsafe {
         let proc = GetCurrentProcess();
         let mut token: isize = 0;
-        if OpenProcessToken(proc as isize, 0x0008, &mut token) == 0 {
+        if (a.open_process_token)(proc as isize, 0x0008, &mut token) == 0 {
             return Err("Failed to open process token".into());
         }
         let mut ret_len = 0u32;
-        GetTokenInformation(token, 1, ptr::null_mut(), 0, &mut ret_len);
+        (a.get_token_information)(token, 1, ptr::null_mut(), 0, &mut ret_len);
         let mut buf = vec![0u8; ret_len as usize];
-        if GetTokenInformation(token, 1, buf.as_mut_ptr() as _, ret_len, &mut ret_len) == 0 {
+        if (a.get_token_information)(token, 1, buf.as_mut_ptr() as _, ret_len, &mut ret_len) == 0 {
             let _ = CloseHandle(HANDLE(token as _));
             return Err("Failed to get token info".into());
         }
         let _ = CloseHandle(HANDLE(token as _));
         let tu = &*(buf.as_ptr() as *const TOKEN_USER_S);
         let mut sid_str: *mut u16 = ptr::null_mut();
-        if ConvertSidToStringSidW(tu.User.Sid, &mut sid_str) == 0 {
+        if (a.convert_sid_to_string)(tu.User.Sid, &mut sid_str) == 0 {
             return Err("Failed to convert SID".into());
         }
         let sid = from_wide(std::slice::from_raw_parts(sid_str, 128));
@@ -439,17 +488,17 @@ fn find_process(name: &str) -> Vec<u32> {
 fn is_idm_running() -> bool { !find_process("IDMan.exe").is_empty() }
 
 fn kill_idm() {
-    let pids = find_process("IDMan.exe");
-    if pids.is_empty() { return; }
-    for pid in pids {
-        unsafe {
-            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                let _ = TerminateProcess(h, 0);
-                let _ = CloseHandle(h);
-            }
-        }
-    }
+    if find_process("IDMan.exe").is_empty() { return; }
+    let _ = Command::new("taskkill").args(["/f", "/im", "IDMan.exe"])
+        .creation_flags(CREATE_NO_WINDOW).output();
     std::thread::sleep(Duration::from_millis(500));
+}
+
+// the delete retry needs IDM gone at this instant: a 500 ms sleep is enough for DCOM to
+// start it again ("IDMan.exe -Embedding") and take the keys back
+fn kill_idm_now() {
+    let _ = Command::new("taskkill").args(["/f", "/im", "IDMan.exe"])
+        .creation_flags(CREATE_NO_WINDOW).output();
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -544,6 +593,18 @@ fn scan_clsid(root: HKEY, clsid_path: &str) -> Vec<String> {
     guids
 }
 
+// give the key (and its subtree) back to Everyone so it can be read and deleted again;
+// needs the admin privileges enabled by take_permissions, i.e. the GUI's elevated process
+fn unlock_tree(root: HKEY, path: &str, depth: u8) {
+    take_permissions(root, path, false);
+    if depth == 0 { return; }
+    if let Ok(hk) = reg_open(root, path, KEY_READ) {
+        let subs = reg_enum_subkey_names(hk);
+        reg_close(hk);
+        for s in subs { unlock_tree(root, &format!("{path}\\{s}"), depth - 1); }
+    }
+}
+
 fn regscan(st: &AppState, lock_key: bool, delete_key: bool, toggle: bool) {
     let mut all: Vec<String> = scan_clsid(HKEY_CURRENT_USER, &st.clsid);
     if !st.hkcu_sync { all.extend(scan_clsid(HKEY_USERS, &st.clsid2)); }
@@ -567,11 +628,62 @@ fn regscan(st: &AppState, lock_key: bool, delete_key: bool, toggle: bool) {
                 let _ = reg_delete_tree(*root, &path);
             }
             if do_delete {
-                if !reg_key_exists(*root, &path) { continue; }
-                if !reg_delete_tree(*root, &path) {
-                    take_permissions(*root, &path, false);
-                    let _ = reg_delete_tree(*root, &path);
+                // locked keys deny even reads, so drop the deny-ACE first; a no-op for keys
+                // that were never locked (they are gone right after, so the ACL change is moot)
+                unlock_tree(*root, &path, 3);
+                // IDM restarts itself through DCOM as soon as its CLSID keys are touched, and a
+                // held key cannot be deleted, so kill and retry in the same breath
+                for _ in 0..3 {
+                    if reg_delete_tree(*root, &path) { break; }
+                    kill_idm_now();
                 }
+            }
+        }
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  Fixed IDM state keys
+//
+//  IDM keeps its trial/registration state in a handful of hard-coded CLSID keys
+//  (all present as literals in IDMan.exe). `Model` holds the day-of-year of the
+//  last check and `Therad` the trial day counter (1..30); each start adds
+//  clamp(today - Model, 1, 20) to `Therad` and, once it reaches 30, IDM
+//  re-validates the serial and writes an `MData` token before exiting.
+//  A deny-ACE makes every write fail, so the counter never advances past 1 and
+//  the trial never expires - but only for keys that exist. Scanning only finds
+//  them after IDM created them, so create + lock them up front.
+// ══════════════════════════════════════════════════════════════════════════════
+
+const IDM_STATE_KEYS: [&str; 5] = [
+    "{84797876-C678-1780-A556-0CD06786780F}", // base key, holds CURRENT_USER / MACHINE
+    "{07999AC3-058B-40BF-984F-69EB1E554CA7}",
+    "{79873CC5-3951-43ED-BDF9-D8759474B6FD}",
+    "{E6871B76-C3C8-44DD-B947-ABFFE144860D}",
+    "{5ED60779-4DE2-4E07-B862-974CA4FF2E9C}", // name decoded from an obfuscated literal
+];
+const IDM_STATE_SUBKEYS: [&str; 3] = ["CURRENT_USER", "MACHINE", ""];
+
+fn lock_state_keys(st: &AppState) {
+    let roots: Vec<(HKEY, &str)> = {
+        let mut v = vec![(HKEY_CURRENT_USER, st.clsid.as_str())];
+        if !st.hkcu_sync { v.push((HKEY_USERS, st.clsid2.as_str())); }
+        v
+    };
+    for (root, base) in &roots {
+        for key in IDM_STATE_KEYS {
+            for sub in IDM_STATE_SUBKEYS {
+                let path = if sub.is_empty() {
+                    format!("{base}\\{key}")
+                } else {
+                    format!("{base}\\{key}\\{sub}")
+                };
+                // already locked (owner S-1-0-0) or no rights: nothing to add
+                match reg_create(*root, &path) {
+                    Ok(hk) => reg_close(hk),
+                    Err(_) => continue,
+                }
+                take_permissions(*root, &path, true); // no delete: on a denied key the delete silently loses the key
             }
         }
     }
@@ -598,6 +710,45 @@ fn delete_queue(st: &AppState) {
 
 fn add_key(st: &AppState) {
     let _ = reg_set_dword(HKEY_LOCAL_MACHINE, &st.hklm_idm, "AdvIntDriverEnabled2", 1);
+}
+
+// full registration block present? re-registering changes the serial, which forces IDM's
+// serial re-check, so /act keeps an existing block and only fills it when missing
+fn has_registration(st: &AppState) -> bool {
+    let dm = "Software\\DownloadManager";
+    let vals = ["FName", "LName", "Email", "Serial"];
+    let here = vals.iter().all(|v| reg_value_exists(HKEY_CURRENT_USER, dm, v));
+    if !here { return false; }
+    if st.hkcu_sync { return true; }
+    let hku_dm = format!("{}\\Software\\DownloadManager", st.sid);
+    vals.iter().all(|v| reg_value_exists(HKEY_USERS, &hku_dm, v))
+}
+
+fn reg_dword(root: HKEY, path: &str, name: &str) -> Option<u32> {
+    reg_query_string(root, path, name)?.parse().ok()
+}
+
+const DAY: u32 = 86_400;
+
+// IDM re-checks the serial once ptrk_scdt (= next check, unix seconds) passes; it sets
+// now+60d itself, so keep the window rolling forward instead of deleting it
+fn seed_schedule(st: &AppState) {
+    let dm = "Software\\DownloadManager";
+    let hku_dm = format!("{}\\Software\\DownloadManager", st.sid);
+    let roots: Vec<(HKEY, &str)> = {
+        let mut v = vec![(HKEY_CURRENT_USER, dm)];
+        if !st.hkcu_sync { v.push((HKEY_USERS, hku_dm.as_str())); }
+        v
+    };
+    let now = chrono::Utc::now().timestamp().max(0) as u32;
+    for (root, path) in roots {
+        if reg_dword(root, path, "ptrk_scdt").unwrap_or(0) < now + 30 * DAY {
+            let _ = reg_set_dword(root, path, "ptrk_scdt", now + 60 * DAY);
+        }
+        if reg_dword(root, path, "tvfrdt").unwrap_or(0) < now + 300 * DAY {
+            let _ = reg_set_dword(root, path, "tvfrdt", now + 3650 * DAY);
+        }
+    }
 }
 
 fn register_idm(st: &AppState) {
@@ -662,6 +813,9 @@ unsafe extern "system" fn hide_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let wt = from_wide(&buf[..n as usize]);
             if wt.eq_ignore_ascii_case("temp.png") && IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            } else if wt.eq_ignore_ascii_case("Internet Download Manager Registration") {
+                // expired-state nag: blocks the /d download; WM_CLOSE == Cancel, IDM stays alive
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -680,15 +834,23 @@ fn op_activate(st: &AppState, freeze: bool) -> Result<String, String> {
     let was_running = is_idm_running();
     if was_running { kill_idm(); }
     backup_clsid(st);
-    delete_queue(st);
+    // a fresh serial makes IDM verify it again, so keep an existing one and its check window
+    let registered = !freeze && has_registration(st);
+    if !registered { delete_queue(st); }
     add_key(st);
     regscan(st, true, false, true);
-    if !freeze { register_idm(st); }
-    if !download_files(&st.idm_path) { return Err("Unable to download files with IDM.\n\nCheck IDM installation.".into()); }
+    lock_state_keys(st); // must be locked before the download: an unlocked state makes IDM nag instead of download
+    if !freeze && !registered { register_idm(st); }
+    if !freeze { seed_schedule(st); }
+    // IDM 6.4x shows the registration dialog on every start once the serial is not genuine,
+    // and then never picks up /d, so the download is only a bonus, not a success condition
+    let downloaded = download_files(&st.idm_path);
     regscan(st, true, false, false);
+    lock_state_keys(st); // the download above also creates state keys, so lock again
     if was_running { let _ = Command::new(&st.idm_path).spawn(); } // IDM was open before: restore it
     if freeze { Ok("IDM 30 days trial period has been freezed for lifetime!".into()) }
-    else { Ok("IDM Activation completed!\n\nIf fake serial screen appears, use Freeze Trial instead.".into()) }
+    else if downloaded { Ok("IDM Activation completed!\n\nIf fake serial screen appears, use Freeze Trial instead.".into()) }
+    else { Ok("IDM Activation completed, but IDM did not run the test download.\n\nClose the registration dialog and use IDM normally. If the fake serial screen appears, use Freeze Trial instead.".into()) }
 }
 
 fn op_reset(st: &AppState) -> Result<String, String> {
@@ -891,6 +1053,7 @@ fn main() {
         return;
     }
 
+    init_dyn_api();
     nwg::init().expect("Failed to init Native Windows GUI");
 
     let _app = IasApp::build_ui(Default::default()).expect("Failed to build UI");

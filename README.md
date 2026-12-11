@@ -21,7 +21,7 @@ ias-rs.exe /task     register the daily job (runs "ias-rs.exe /act" headless)
 ias-rs.exe /untask   remove it
 ```
 
-`/act` re-locks the new IDM CLSID keys and re-applies the registration without any UAC prompt; it logs one line to `%TEMP%\ias-rs.log`. Use the GUI **Activate** once (elevated) for the initial full activation.
+`/act` re-locks the new IDM CLSID keys and re-applies the registration without any UAC prompt; it logs one line to `%TEMP%\ias-rs.log`. An existing serial is kept and its 60-day re-check window is pushed forward, so the serial is not re-rolled on every run. Use the GUI **Activate** once (elevated) for the initial full activation.
 
 ## License
 
