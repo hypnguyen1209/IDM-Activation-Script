@@ -742,7 +742,7 @@ fn seed_schedule(st: &AppState) {
     };
     let now = chrono::Utc::now().timestamp().max(0) as u32;
     for (root, path) in roots {
-        if reg_dword(root, path, "ptrk_scdt").unwrap_or(0) < now + 30 * DAY {
+        if reg_dword(root, path, "ptrk_scdt").unwrap_or(0) < now + 45 * DAY {
             let _ = reg_set_dword(root, path, "ptrk_scdt", now + 60 * DAY);
         }
         if reg_dword(root, path, "tvfrdt").unwrap_or(0) < now + 300 * DAY {
@@ -1065,7 +1065,7 @@ fn main() {
 //  Headless mode — "ias-rs.exe /act" for Task Scheduler (logs to C:\Windows\Temp\ias-rs.log)
 // ══════════════════════════════════════════════════════════════════════════════
 
-const TASK_NAME: &str = r"IAS-RS Daily Activation";
+const TASK_NAME: &str = r"IAS-RS Activation";
 
 fn log(msg: &str) {
     let sr = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -1108,13 +1108,13 @@ fn run_headless() -> i32 {
             // user-level task: no UAC at registration or at run; StartWhenAvailable catches a missed 12:00
             let script = format!(
                 "Register-ScheduledTask -TaskName '{TASK_NAME}' -Force \
-                 -Trigger (New-ScheduledTaskTrigger -Daily -At '12:00') \
+                 -Trigger (New-ScheduledTaskTrigger -Daily -DaysInterval 30 -At '12:00') \
                  -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) \
                  -Action (New-ScheduledTaskAction -Execute '{}' -Argument '/act')",
                 exe.display()
             );
             match Command::new("powershell").args(["-NoProfile", "-Command", &script]).output() {
-                Ok(o) if o.status.success() => { println!("Task '{TASK_NAME}' created: runs daily at 12:00 (user level, no UAC)."); 0 }
+                Ok(o) if o.status.success() => { println!("Task '{TASK_NAME}' created: runs every 30 days at 12:00 (user level, no UAC)."); 0 }
                 Ok(o) => { eprintln!("Register-ScheduledTask failed: {}", String::from_utf8_lossy(&o.stderr)); 1 }
                 Err(e) => { eprintln!("powershell failed: {e}"); 1 }
             }

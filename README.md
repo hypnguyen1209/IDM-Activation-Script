@@ -14,10 +14,10 @@ A lightweight native Windows tool to activate and manage the trial of [Internet 
 
 ## Scheduled re-activation (headless, no UAC)
 
-IDM 6.42b3+ periodically re-checks the serial and re-arms its nag through freshly generated registry keys. Register a daily Task Scheduler job (runs at 12:00, also fires if the PC was off at that time):
+IDM 6.42b3+ periodically re-checks the serial and re-arms its nag through freshly generated registry keys. Register a Task Scheduler job that repeats every 30 days (runs at 12:00, also fires if the PC was off at that time):
 
 ```text
-ias-rs.exe /task     register the daily job (runs "ias-rs.exe /act" headless)
+ias-rs.exe /task     register the job (runs "ias-rs.exe /act" headless)
 ias-rs.exe /untask   remove it
 ```
 
