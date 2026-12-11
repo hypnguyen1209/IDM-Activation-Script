@@ -23,6 +23,80 @@ ias-rs.exe /untask   remove it
 
 `/act` re-locks the new IDM CLSID keys and re-applies the registration without any UAC prompt; it logs one line to `%TEMP%\ias-rs.log`. An existing serial is kept and its 60-day re-check window is pushed forward, so the serial is not re-rolled on every run. Use the GUI **Activate** once (elevated) for the initial full activation.
 
+## How IDM re-checks the license
+
+Nothing in this tool patches a binary. Everything below is registry state that `IDMan.exe` reads and writes on its own; the tool only decides whether those writes can land.
+
+### State it keeps
+
+| Value | Where | Meaning |
+|---|---|---|
+| `Model` | state keys | day-of-year of the last evaluation |
+| `Therad` | state keys | trial day counter, `1`…`30` |
+| `MData` | state keys | 256-byte token written when the serial fails; marks that key as consumed |
+| `ptrk_scdt` | `HKCU\Software\DownloadManager` | next serial check, unix seconds — IDM sets it to now + 60 days |
+| `LastCheckQU`, `LstCheck`, `radxcnt` | `HKCU\Software\DownloadManager` | last check time, last check date, check attempt counter |
+| `tvfrdt` | `HKCU\Software\DownloadManager` | trial valid-until, unix seconds |
+| `FName`, `LName`, `Email`, `Serial` | `HKCU\Software\DownloadManager` and `HKLM\...\Internet Download Manager` | registration block, re-read from the machine key before the exit path |
+
+The counters live in five hard-coded CLSID keys that are present as literals in `IDMan.exe`, each with a `CURRENT_USER` and a `MACHINE` variant:
+
+```text
+{84797876-C678-1780-A556-0CD06786780F}
+{07999AC3-058B-40BF-984F-69EB1E554CA7}
+{79873CC5-3951-43ED-BDF9-D8759474B6FD}
+{E6871B76-C3C8-44DD-B947-ABFFE144860D}
+{5ED60779-4DE2-4E07-B862-974CA4FF2E9C}
+```
+
+They are stored under `HKCU\Software\Classes\Wow6432Node\CLSID` (x64) or `HKCU\Software\Classes\CLSID` (x86), mirrored in `HKU\<sid>` when the two hives are not synced.
+
+### The cycle
+
+```mermaid
+flowchart TD
+    A[IDM starts or a download begins] --> B{"ptrk_scdt due?"}
+    B -- no --> L[Run normally, no nag]
+    B -- yes --> C{Open a state key}
+    C -- "ACCESS_DENIED (locked)" --> D[Assume a fresh trial<br/>Therad = 1]
+    C -- opened --> E["delta = clamp(day-of-year − Model, 1, 20)<br/>Therad += delta; Model = today"]
+    D --> L
+    E --> F{Therad ≥ 30}
+    F -- no --> L
+    F -- yes --> G[Read Serial/FName/LName/Email<br/>from HKLM Internet Download Manager]
+    G --> H{Serial 23 chars<br/>dashes at 5 / 11 / 17}
+    H -- yes --> I[Write MData, run quietly]
+    H -- no --> J["Write MData token, RegFlushKey, ExitProcess(0)<br/>= nag"]
+```
+
+Every launch bumps the attempt counter `radxcnt`, while the day arithmetic sits behind the `ptrk_scdt` window — that split is what makes a locked key freeze the trial instead of just corrupting a counter.
+
+`Therad` advances at most 20 days per evaluation and stops at 30. `MData` is the anti-rollback marker: its presence makes IDM skip that key on the next pass, so deleting the serial alone no longer helps.
+
+### What the tool does about it
+
+```mermaid
+flowchart TD
+    subgraph idm [IDM]
+        A[RegOpenKeyEx / RegSetValueEx<br/>on the 5 state keys]
+        B[(trial counters<br/>Model, Therad, MData)]
+        A -->|write| B
+    end
+    subgraph tool [ias-rs]
+        C[lock_state_keys<br/>create + deny-ACE Everyone]
+        D["seed_schedule<br/>ptrk_scdt = now + 60d"]
+        F[Reset<br/>take ownership, drop ACE, delete]
+    end
+    C -->|blocks the open| A
+    D -->|postpones the check| G[serial re-check]
+    F -->|undoes| C
+    E[task every 30 days] --> D
+```
+
+### Verified on
+
+`IDMan.exe` 6.43b20 (x86), Windows 10 22H2. The routine was located at `0x4e0a0`–`0x4e61c` of that build; the `MACHINE` / `CURRENT_USER` variants come from an obfuscated literal at `0x12f5c0` (XOR `0x12`, format `%s{%s}`). Addresses shift between IDM builds, the CLSID literals and value names have not so far.
+
 ## License
 
 MIT
