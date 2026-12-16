@@ -18,7 +18,19 @@ A lightweight native Windows tool to activate and manage the trial of [Internet 
 | **Activate** | Locks the keys and writes a registration block, so the serial check keeps passing |
 | **Patch IDMan.exe** | Patches the binary itself: the license check always returns "licensed" and the registration dialog is skipped |
 
-**Patch IDMan.exe** works on `IDMan.exe` 6.43b20 (the four byte signatures are checked first, so an unknown build is refused instead of corrupted). It backs the original up to `IDMan.exe.ias.bak` next to the exe; restore by renaming that file back. IDM's own updater replaces the patched file, so keep updates disabled. Nothing else is touched: no registry keys, no serial, no scheduled task needed.
+**Patch IDMan.exe** derives its targets from the file it is given, so it is not tied to one build:
+
+| Step | Anchor |
+|---|---|
+| 1 | resource id of the `RT_DIALOG` template containing `Internet Download Manager Registration` (or the "Please enter your registration details" body) |
+| 2 | the constructor: the function that pushes that id and calls the resource loader |
+| 3 | every caller of that constructor whose next call is `CDialog::DoModal` |
+
+Each of those `DoModal` calls is replaced with `xor eax,eax` + three `nop`s, so the dialog never runs and the callers take their existing "cancelled" path. The license check itself is left alone — the dialog is what blocks `/d` and what nags.
+
+The original is backed up once to `IDMan.exe.ias.bak` next to the exe; restore by renaming it back. IDM's own updater replaces the patched file, so keep updates disabled. Nothing else is touched: no registry keys, no serial, no scheduled task needed.
+
+If a future build changes both dialog strings and the tool reports *the registration dialog was not found*, the site list can be re-derived with a debugger (x64dbg, attach `IDMan.exe`, break on `DialogBoxIndirectParamW`, walk the return addresses back to the `call` that shows the registration dialog, then check its caller's `push <dialog id>`): add the resource title to `DIALOG_TITLES` and the tool finds the rest again.
 
 ```text
 ias-rs.exe /patch    apply the binary patch headless

@@ -866,23 +866,23 @@ fn op_reset(st: &AppState) -> Result<String, String> {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-//  Binary patch (IDMan.exe 6.43b20)
+//  Binary patch (IDMan.exe)
 //
-//  The license check lives only in IDMan.exe (no license logic in any DLL).
-//  Each site is: VA, original bytes, patched bytes.
-//   0x44d3f0  license check function  -> mov eax,1; ret  (always "licensed")
-//   0x453958  registration dialog, site 1 -> xor eax,eax (DoModal returns 0)
-//   0x489fbe  registration dialog, site 2
-//   0x495630  registration dialog, site 3
-//  Sites 2-4 only matter when no serial is stored: with a serial the dialog
-//  does not appear, and site 1 is enough.
+//  The license logic lives only in IDMan.exe. Nothing is hard-coded per build:
+//  the dialog sites are rediscovered from the PE image itself.
+//   1. dialog id: the RT_DIALOG template whose text is DIALOG_TITLE
+//   2. constructor: the function that pushes that id and calls the resource loader
+//   3. its callers: each builds the dialog and then calls CDialog::DoModal
+//  Every such DoModal call is replaced with "xor eax,eax; nop*3": the dialog is
+//  never shown and eax=0 is the "cancel" result the callers already handle.
+//  (IDM never verifies its own signature; the PE checksum is not checked either.)
 // ══════════════════════════════════════════════════════════════════════════════
 
-const PATCH_SITES: [(u32, &[u8], &[u8]); 4] = [
-    (0x44d3f0, &[0x55, 0x8D, 0xAC, 0x24, 0x9C, 0xF7], &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]),
-    (0x453958, &[0xE8, 0xA0, 0xA6, 0x22, 0x00], &[0x31, 0xC0, 0x90, 0x90, 0x90]),
-    (0x489fbe, &[0xE8, 0x3A, 0x40, 0x1F, 0x00], &[0x31, 0xC0, 0x90, 0x90, 0x90]),
-    (0x495630, &[0xE8, 0xC8, 0x89, 0x1E, 0x00], &[0x31, 0xC0, 0x90, 0x90, 0x90]),
+const PATCH_BYTES: [u8; 5] = [0x31, 0xC0, 0x90, 0x90, 0x90];
+// either string identifies the dialog resource; a build that renames one keeps the other
+const DIALOG_TITLES: [&str; 2] = [
+    "Internet Download Manager Registration",
+    "Please enter your registration details",
 ];
 
 fn u16_le(d: &[u8], o: usize) -> Option<u16> {
@@ -893,25 +893,161 @@ fn u32_le(d: &[u8], o: usize) -> Option<u32> {
     d.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-// PE32 VA -> file offset; section table only, enough for .text
-fn va_to_file_off(d: &[u8], va: u32) -> Option<usize> {
-    let pe = u32_le(d, 0x3c)? as usize;
-    if d.get(pe..pe + 4)? != b"PE\0\0" { return None; }
-    let nsec = u16_le(d, pe + 6)? as usize;
-    let opt = u16_le(d, pe + 20)? as usize;
-    let base = u32_le(d, pe + 0x34)?;
-    let rva = va.checked_sub(base)?;
-    let mut off = pe + 24 + opt;
-    for _ in 0..nsec {
-        let sva = u32_le(d, off + 12)?;
-        let ssz = u32_le(d, off + 16)?;
-        let raw = u32_le(d, off + 20)?;
-        if rva >= sva && rva < sva + ssz {
-            return Some((raw + (rva - sva)) as usize);
+struct Pe {
+    base: u32,
+    sections: Vec<([u8; 8], u32, u32, u32, u32)>, // name, rva, vsz, raw, rsz
+}
+
+impl Pe {
+    fn parse(d: &[u8]) -> Option<Pe> {
+        let pe = u32_le(d, 0x3c)? as usize;
+        if d.get(pe..pe + 4)? != b"PE\0\0" { return None; }
+        let nsec = u16_le(d, pe + 6)? as usize;
+        let opt = u16_le(d, pe + 20)? as usize;
+        let base = u32_le(d, pe + 0x34)?;
+        let mut sections = Vec::with_capacity(nsec);
+        let mut off = pe + 24 + opt;
+        for _ in 0..nsec {
+            let mut name = [0u8; 8];
+            name.copy_from_slice(d.get(off..off + 8)?);
+            sections.push((
+                name,
+                u32_le(d, off + 12)?,
+                u32_le(d, off + 8)?,
+                u32_le(d, off + 20)?,
+                u32_le(d, off + 16)?,
+            ));
+            off += 40;
         }
-        off += 40;
+        Some(Pe { base, sections })
+    }
+
+    fn off_of_rva(&self, rva: u32) -> Option<usize> {
+        for (_, sva, vsz, raw, rsz) in &self.sections {
+            if rva >= *sva && rva < *sva + (*rsz).max(*vsz) {
+                return Some((*raw + (rva - *sva)) as usize);
+            }
+        }
+        None
+    }
+
+    fn va_of_off(&self, off: usize) -> Option<u32> {
+        for (_, sva, _, raw, rsz) in &self.sections {
+            let r = *raw as usize;
+            if off >= r && off < r + *rsz as usize {
+                return Some(self.base + *sva + (off - r) as u32);
+            }
+        }
+        None
+    }
+
+    // (file offset, length) of the named section
+    fn span(&self, name: &[u8]) -> Option<(usize, usize)> {
+        self.sections.iter().find(|(n, ..)| &n[..name.len()] == name).map(|(_, _, _, raw, rsz)| (*raw as usize, *rsz as usize))
+    }
+}
+
+// Resource directory entries: (name or id, is_dir, target offset relative to .rsrc)
+fn res_entries(d: &[u8], rsrc_raw: usize, dir_off: usize) -> Option<Vec<(u32, bool, u32)>> {
+    let p = rsrc_raw + dir_off;
+    let nn = u16_le(d, p + 12)? as usize;
+    let ni = u16_le(d, p + 14)? as usize;
+    let mut out = Vec::with_capacity(nn + ni);
+    for i in 0..nn + ni {
+        let name = u32_le(d, p + 16 + i * 8)?;
+        let target = u32_le(d, p + 20 + i * 8)?;
+        out.push((name, target & 0x8000_0000 != 0, target & 0x7fff_ffff));
+    }
+    Some(out)
+}
+
+// resource id of the RT_DIALOG template containing one of DIALOG_TITLES
+fn dialog_id(d: &[u8], pe: &Pe) -> Option<u32> {
+    let (rsrc_raw, _) = pe.span(b".rsrc")?;
+    let needles: Vec<Vec<u8>> = DIALOG_TITLES.iter().map(|t| t.encode_utf16().flat_map(|c| c.to_le_bytes()).collect()).collect();
+    for (typ, is_dir, toff) in res_entries(d, rsrc_raw, 0)? {
+        if typ != 5 || !is_dir { continue; }
+        for (id, is_dir2, roff) in res_entries(d, rsrc_raw, toff as usize)? {
+            if !is_dir2 { continue; }
+            for (_, is_dir3, loff) in res_entries(d, rsrc_raw, roff as usize)? {
+                if is_dir3 { continue; }
+                let p = rsrc_raw + loff as usize;
+                let (Some(rva), Some(size)) = (u32_le(d, p), u32_le(d, p + 4)) else { continue; };
+                let Some(off) = pe.off_of_rva(rva) else { continue; };
+                if let Some(b) = d.get(off..off + size as usize) {
+                    if needles.iter().any(|n| b.windows(n.len()).any(|w| w == n.as_slice())) { return Some(id); }
+                }
+            }
+        }
     }
     None
+}
+
+// first byte of the function that contains `off`: the byte after the nearest CC run
+fn fn_start(d: &[u8], off: usize) -> Option<usize> {
+    let lo = off.saturating_sub(0x2000);
+    let mut j = off.checked_sub(1)?;
+    while j > lo {
+        if d[j] == 0xCC && d.get(j + 1) != Some(&0xCC) { return Some(j + 1); }
+        j -= 1;
+    }
+    None
+}
+
+fn rel32_target(d: &[u8], call_off: usize, pe: &Pe) -> Option<u32> {
+    let rel = i32::from_le_bytes([*d.get(call_off + 1)?, *d.get(call_off + 2)?, *d.get(call_off + 3)?, *d.get(call_off + 4)?]);
+    Some((pe.va_of_off(call_off)? as i64 + 5 + rel as i64) as u32)
+}
+
+// file offsets of the DoModal calls that show the registration dialog
+fn find_dialog_sites(d: &[u8], pe: &Pe) -> Option<Vec<usize>> {
+    let (text_off, text_len) = pe.span(b".text")?;
+    let id = dialog_id(d, pe)?;
+    let push = [0x68u8, id as u8, (id >> 8) as u8, (id >> 16) as u8, (id >> 24) as u8];
+    let mut best: Vec<usize> = Vec::new();
+    let mut p = text_off;
+    while p + 5 + 21 < text_off + text_len {
+        if d[p..p + 5] == push {
+            // the constructor: enclosing function of this push, only if a call follows it
+            let has_call = (p + 5..(p + 21).min(text_off + text_len - 5)).any(|q| d[q] == 0xE8);
+            if has_call {
+                if let Some(st) = fn_start(d, p) {
+                    if let Some(ctor) = pe.va_of_off(st) {
+                        // callers of the constructor, then the next call in the same function: DoModal
+                        let mut sites: Vec<usize> = Vec::new();
+                        let mut modal: Option<u32> = None;
+                        let mut q = text_off;
+                        while q + 5 < text_off + text_len {
+                            if d[q] == 0xE8 && rel32_target(d, q, pe) == Some(ctor) {
+                                let mut r = q + 5;
+                                let end = (q + 0x200).min(text_off + text_len - 5);
+                                while r < end {
+                                    if d[r..r + 5] == PATCH_BYTES { sites.push(r); break; }
+                                    if d[r] == 0xE8 {
+                                        if let Some(t) = rel32_target(d, r, pe) {
+                                            if t != ctor {
+                                                match modal {
+                                                    None => { modal = Some(t); sites.push(r); }
+                                                    Some(m) if m == t => sites.push(r),
+                                                    _ => {}
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    r += 1;
+                                }
+                            }
+                            q += 1;
+                        }
+                        if sites.len() > best.len() { best = sites; }
+                    }
+                }
+            }
+        }
+        p += 1;
+    }
+    if best.is_empty() { None } else { Some(best) }
 }
 
 fn op_patch(st: &AppState) -> Result<String, String> {
@@ -919,26 +1055,23 @@ fn op_patch(st: &AppState) -> Result<String, String> {
     let was_running = is_idm_running();
     if was_running { kill_idm(); }
     let mut data = std::fs::read(&st.idm_path).map_err(|e| format!("Cannot read IDMan.exe: {e}"))?;
-    let unsupported = "Unsupported IDMan.exe build (6.43b20 expected).";
+    let pe = Pe::parse(&data).ok_or("IDMan.exe is not a valid PE image.")?;
+    let sites = find_dialog_sites(&data, &pe).ok_or("Unsupported IDMan.exe build: the registration dialog was not found.")?;
     let mut already = 0;
-    let mut offs = Vec::with_capacity(PATCH_SITES.len());
-    for (va, orig, new) in PATCH_SITES {
-        let off = va_to_file_off(&data, va).ok_or(unsupported)?;
-        let cur = data.get(off..off + new.len()).ok_or(unsupported)?;
-        if cur == new { already += 1; }
-        else if cur != orig { return Err(format!("{unsupported}\n\nBytes at 0x{va:x} do not match.")); }
-        offs.push(off);
+    for &off in &sites {
+        let cur = data.get(off..off + PATCH_BYTES.len()).ok_or("Unsupported IDMan.exe build: site out of range.")?;
+        if cur == PATCH_BYTES { already += 1; }
+        else if cur[0] != 0xE8 { return Err(format!("Unsupported IDMan.exe build: unexpected bytes at 0x{:x}.", pe.va_of_off(off).unwrap_or(0))); }
     }
-    let msg = if already == PATCH_SITES.len() {
-        "IDMan.exe is already patched.".to_string()
+    let addrs: Vec<String> = sites.iter().filter_map(|&o| pe.va_of_off(o).map(|v| format!("0x{v:x}"))).collect();
+    let msg = if already == sites.len() {
+        format!("IDMan.exe is already patched. ({} sites: {})", sites.len(), addrs.join(", "))
     } else {
         let bak = st.idm_path.with_extension("exe.ias.bak");
         if !bak.exists() { std::fs::copy(&st.idm_path, &bak).map_err(|e| format!("Backup failed: {e}"))?; }
-        for (off, (_, _, new)) in offs.iter().zip(PATCH_SITES.iter()) {
-            data[*off..*off + new.len()].copy_from_slice(new);
-        }
+        for &off in &sites { data[off..off + PATCH_BYTES.len()].copy_from_slice(&PATCH_BYTES); }
         std::fs::write(&st.idm_path, &data).map_err(|e| format!("Write failed: {e}"))?;
-        format!("IDMan.exe patched! License check and registration nag are disabled.\n\nOriginal backup: {}", bak.display())
+        format!("IDMan.exe patched! Registration nag is disabled ({} sites: {}).\n\nOriginal backup: {}", sites.len(), addrs.join(", "), bak.display())
     };
     if was_running { let _ = Command::new(&st.idm_path).spawn(); }
     Ok(msg)
