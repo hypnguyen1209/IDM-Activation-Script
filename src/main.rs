@@ -999,6 +999,32 @@ fn rel32_target(d: &[u8], call_off: usize, pe: &Pe) -> Option<u32> {
     Some((pe.va_of_off(call_off)? as i64 + 5 + rel as i64) as u32)
 }
 
+// offset of the optional-header CheckSum field; IDM validates it and shows
+// "The main IDM executable file is damaged" when it does not match the file
+fn checksum_off(d: &[u8]) -> Option<usize> {
+    let pe = u32_le(d, 0x3c)? as usize;
+    if d.get(pe..pe + 4)? != b"PE\0\0" { return None; }
+    Some(pe + 24 + 64)
+}
+
+fn pe_checksum(d: &[u8], ck_off: usize) -> Option<u32> {
+    let mut s: u32 = 0;
+    let mut i = 0;
+    while i + 1 < d.len() {
+        let w = if i == ck_off || i == ck_off + 2 { 0 } else { u16::from_le_bytes([d[i], d[i + 1]]) as u32 };
+        s += w;
+        s = (s & 0xffff) + (s >> 16);
+        i += 2;
+    }
+    if d.len() & 1 == 1 && d.len() - 1 != ck_off {
+        s += d[d.len() - 1] as u32;
+        s = (s & 0xffff) + (s >> 16);
+    }
+    s = (s & 0xffff) + (s >> 16);
+    s = s.wrapping_add(d.len() as u32);
+    Some(s)
+}
+
 // file offsets of the DoModal calls that show the registration dialog
 fn find_dialog_sites(d: &[u8], pe: &Pe) -> Option<Vec<usize>> {
     let (text_off, text_len) = pe.span(b".text")?;
@@ -1054,7 +1080,7 @@ fn op_patch(st: &AppState) -> Result<String, String> {
     if !st.idm_path.exists() { return Err("IDM [Internet Download Manager] is not installed.\n\nDownload it from internetdownloadmanager.com".into()); }
     let was_running = is_idm_running();
     if was_running { kill_idm(); }
-    let mut data = std::fs::read(&st.idm_path).map_err(|e| format!("Cannot read IDMan.exe: {e}"))?;
+    let data = std::fs::read(&st.idm_path).map_err(|e| format!("Cannot read IDMan.exe: {e}"))?;
     let pe = Pe::parse(&data).ok_or("IDMan.exe is not a valid PE image.")?;
     let sites = find_dialog_sites(&data, &pe).ok_or("Unsupported IDMan.exe build: the registration dialog was not found.")?;
     let mut already = 0;
@@ -1064,14 +1090,21 @@ fn op_patch(st: &AppState) -> Result<String, String> {
         else if cur[0] != 0xE8 { return Err(format!("Unsupported IDMan.exe build: unexpected bytes at 0x{:x}.", pe.va_of_off(off).unwrap_or(0))); }
     }
     let addrs: Vec<String> = sites.iter().filter_map(|&o| pe.va_of_off(o).map(|v| format!("0x{v:x}"))).collect();
-    let msg = if already == sites.len() {
+    // keep the optional-header checksum valid, or IDM refuses to start ("IDMan.exe is damaged")
+    let ck_off = checksum_off(&data).ok_or("IDMan.exe is not a valid PE image.")?;
+    let stored_ck = u32_le(&data, ck_off).unwrap_or(0);
+    let mut patched = data.clone();
+    for &off in &sites { patched[off..off + PATCH_BYTES.len()].copy_from_slice(&PATCH_BYTES); }
+    let want_ck = pe_checksum(&patched, ck_off).ok_or("IDMan.exe is not a valid PE image.")?;
+    let msg = if already == sites.len() && stored_ck == want_ck {
         format!("IDMan.exe is already patched. ({} sites: {})", sites.len(), addrs.join(", "))
     } else {
         let bak = st.idm_path.with_extension("exe.ias.bak");
         if !bak.exists() { std::fs::copy(&st.idm_path, &bak).map_err(|e| format!("Backup failed: {e}"))?; }
-        for &off in &sites { data[off..off + PATCH_BYTES.len()].copy_from_slice(&PATCH_BYTES); }
-        std::fs::write(&st.idm_path, &data).map_err(|e| format!("Write failed: {e}"))?;
-        format!("IDMan.exe patched! Registration nag is disabled ({} sites: {}).\n\nOriginal backup: {}", sites.len(), addrs.join(", "), bak.display())
+        patched[ck_off..ck_off + 4].copy_from_slice(&want_ck.to_le_bytes());
+        std::fs::write(&st.idm_path, &patched).map_err(|e| format!("Write failed: {e}"))?;
+        let fixed = if already == sites.len() { "checksum repaired, " } else { "" };
+        format!("IDMan.exe patched! Registration nag is disabled ({fixed}{} sites: {}).\n\nOriginal backup: {}", sites.len(), addrs.join(", "), bak.display())
     };
     if was_running { let _ = Command::new(&st.idm_path).spawn(); }
     Ok(msg)
