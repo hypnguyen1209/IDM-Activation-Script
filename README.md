@@ -10,7 +10,19 @@ A lightweight native Windows tool to activate and manage the trial of [Internet 
 
 1. Install [IDM](https://www.internetdownloadmanager.com/download.html) (clean install, remove any previous cracks)
 2. Run `ias-rs.exe` as Administrator
-3. Click **Freeze Trial** (recommended) or **Activate**
+3. Pick one of the three modes:
+
+| Mode | What it does |
+|---|---|
+| **Freeze Trial** | Pre-creates and locks IDM's trial-counter keys, so the 30-day trial never advances |
+| **Activate** | Locks the keys and writes a registration block, so the serial check keeps passing |
+| **Patch IDMan.exe** | Patches the binary itself: the license check always returns "licensed" and the registration dialog is skipped |
+
+**Patch IDMan.exe** works on `IDMan.exe` 6.43b20 (the four byte signatures are checked first, so an unknown build is refused instead of corrupted). It backs the original up to `IDMan.exe.ias.bak` next to the exe; restore by renaming that file back. IDM's own updater replaces the patched file, so keep updates disabled. Nothing else is touched: no registry keys, no serial, no scheduled task needed.
+
+```text
+ias-rs.exe /patch    apply the binary patch headless
+```
 
 ## Scheduled re-activation (headless, no UAC)
 

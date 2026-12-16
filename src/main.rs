@@ -866,6 +866,85 @@ fn op_reset(st: &AppState) -> Result<String, String> {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
+//  Binary patch (IDMan.exe 6.43b20)
+//
+//  The license check lives only in IDMan.exe (no license logic in any DLL).
+//  Each site is: VA, original bytes, patched bytes.
+//   0x44d3f0  license check function  -> mov eax,1; ret  (always "licensed")
+//   0x453958  registration dialog, site 1 -> xor eax,eax (DoModal returns 0)
+//   0x489fbe  registration dialog, site 2
+//   0x495630  registration dialog, site 3
+//  Sites 2-4 only matter when no serial is stored: with a serial the dialog
+//  does not appear, and site 1 is enough.
+// ══════════════════════════════════════════════════════════════════════════════
+
+const PATCH_SITES: [(u32, &[u8], &[u8]); 4] = [
+    (0x44d3f0, &[0x55, 0x8D, 0xAC, 0x24, 0x9C, 0xF7], &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]),
+    (0x453958, &[0xE8, 0xA0, 0xA6, 0x22, 0x00], &[0x31, 0xC0, 0x90, 0x90, 0x90]),
+    (0x489fbe, &[0xE8, 0x3A, 0x40, 0x1F, 0x00], &[0x31, 0xC0, 0x90, 0x90, 0x90]),
+    (0x495630, &[0xE8, 0xC8, 0x89, 0x1E, 0x00], &[0x31, 0xC0, 0x90, 0x90, 0x90]),
+];
+
+fn u16_le(d: &[u8], o: usize) -> Option<u16> {
+    d.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn u32_le(d: &[u8], o: usize) -> Option<u32> {
+    d.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+// PE32 VA -> file offset; section table only, enough for .text
+fn va_to_file_off(d: &[u8], va: u32) -> Option<usize> {
+    let pe = u32_le(d, 0x3c)? as usize;
+    if d.get(pe..pe + 4)? != b"PE\0\0" { return None; }
+    let nsec = u16_le(d, pe + 6)? as usize;
+    let opt = u16_le(d, pe + 20)? as usize;
+    let base = u32_le(d, pe + 0x34)?;
+    let rva = va.checked_sub(base)?;
+    let mut off = pe + 24 + opt;
+    for _ in 0..nsec {
+        let sva = u32_le(d, off + 12)?;
+        let ssz = u32_le(d, off + 16)?;
+        let raw = u32_le(d, off + 20)?;
+        if rva >= sva && rva < sva + ssz {
+            return Some((raw + (rva - sva)) as usize);
+        }
+        off += 40;
+    }
+    None
+}
+
+fn op_patch(st: &AppState) -> Result<String, String> {
+    if !st.idm_path.exists() { return Err("IDM [Internet Download Manager] is not installed.\n\nDownload it from internetdownloadmanager.com".into()); }
+    let was_running = is_idm_running();
+    if was_running { kill_idm(); }
+    let mut data = std::fs::read(&st.idm_path).map_err(|e| format!("Cannot read IDMan.exe: {e}"))?;
+    let unsupported = "Unsupported IDMan.exe build (6.43b20 expected).";
+    let mut already = 0;
+    let mut offs = Vec::with_capacity(PATCH_SITES.len());
+    for (va, orig, new) in PATCH_SITES {
+        let off = va_to_file_off(&data, va).ok_or(unsupported)?;
+        let cur = data.get(off..off + new.len()).ok_or(unsupported)?;
+        if cur == new { already += 1; }
+        else if cur != orig { return Err(format!("{unsupported}\n\nBytes at 0x{va:x} do not match.")); }
+        offs.push(off);
+    }
+    let msg = if already == PATCH_SITES.len() {
+        "IDMan.exe is already patched.".to_string()
+    } else {
+        let bak = st.idm_path.with_extension("exe.ias.bak");
+        if !bak.exists() { std::fs::copy(&st.idm_path, &bak).map_err(|e| format!("Backup failed: {e}"))?; }
+        for (off, (_, _, new)) in offs.iter().zip(PATCH_SITES.iter()) {
+            data[*off..*off + new.len()].copy_from_slice(new);
+        }
+        std::fs::write(&st.idm_path, &data).map_err(|e| format!("Write failed: {e}"))?;
+        format!("IDMan.exe patched! License check and registration nag are disabled.\n\nOriginal backup: {}", bak.display())
+    };
+    if was_running { let _ = Command::new(&st.idm_path).spawn(); }
+    Ok(msg)
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
 //  Result Message (thread -> UI)
 // ══════════════════════════════════════════════════════════════════════════════
 
@@ -893,7 +972,7 @@ fn msgbox_err(window: &nwg::Window, msg: &str) {
 
 #[derive(Default, nwd::NwgUi)]
 pub struct IasApp {
-    #[nwg_control(size: (290, 96), position: (400, 280), title: "IDM Activation Script Rust Edition",
+    #[nwg_control(size: (290, 128), position: (400, 280), title: "IDM Activation Script Rust Edition",
         flags: "WINDOW|VISIBLE|MINIMIZE_BOX|SYS_MENU")]
     #[nwg_events(OnWindowClose: [IasApp::on_exit], OnInit: [IasApp::on_init])]
     window: nwg::Window,
@@ -930,8 +1009,13 @@ pub struct IasApp {
     #[nwg_events(OnButtonClick: [IasApp::on_exit])]
     btn_exit: nwg::Button,
 
+    // ── Row 3: binary patch ──
+    #[nwg_control(text: "Patch IDMan.exe", size: (180, 26), position: (8, 72), font: Some(&data.font_normal), enabled: false)]
+    #[nwg_events(OnButtonClick: [IasApp::on_patch])]
+    btn_patch: nwg::Button,
+
     // ── IDM version label ──
-    #[nwg_control(text: "", size: (260, 14), position: (8, 72), font: Some(&data.font_normal))]
+    #[nwg_control(text: "", size: (260, 14), position: (8, 102), font: Some(&data.font_normal))]
     lbl_version: nwg::Label,
 
     // ── Notice for thread -> UI ──
@@ -982,6 +1066,7 @@ impl IasApp {
             self.btn_activate.set_enabled(true);
             self.btn_freeze.set_enabled(true);
             self.btn_reset.set_enabled(true);
+            self.btn_patch.set_enabled(true);
 
             let ver_text = if !st.idm_path.exists() {
                 "IDM: Not installed".to_string()
@@ -1000,6 +1085,7 @@ impl IasApp {
         self.btn_activate.set_enabled(!busy);
         self.btn_freeze.set_enabled(!busy);
         self.btn_reset.set_enabled(!busy);
+        self.btn_patch.set_enabled(!busy);
     }
 
     fn on_activate(&self) {
@@ -1024,6 +1110,14 @@ impl IasApp {
         self.set_busy(true);
         let sender = self.done_notice.sender();
         std::thread::spawn(move || { set_result(op_reset(&st)); sender.notice(); });
+    }
+
+    fn on_patch(&self) {
+        if *self.busy.borrow() { return; }
+        let st = match STATE.get() { Some(s) => s.clone(), None => return };
+        self.set_busy(true);
+        let sender = self.done_notice.sender();
+        std::thread::spawn(move || { set_result(op_patch(&st)); sender.notice(); });
     }
 
     fn on_download(&self) {
@@ -1080,13 +1174,13 @@ fn log(msg: &str) {
     }
 }
 
-fn headless_activate() -> i32 {
+fn headless_state() -> Result<AppState, String> {
     init_dyn_api();
     let arch = get_arch();
-    let sid = match get_user_sid() { Ok(s) => s, Err(e) => { log(&format!("[ERR] {e}")); return 1; } };
-    if !reg_key_exists(HKEY_USERS, &format!("{sid}\\Software")) { log(&format!("[ERR] SID {sid} not found")); return 1; }
+    let sid = get_user_sid()?;
+    if !reg_key_exists(HKEY_USERS, &format!("{sid}\\Software")) { return Err(format!("SID {sid} not found")); }
     let clsid = match arch { Arch::X86 => "Software\\Classes\\CLSID", _ => "Software\\Classes\\Wow6432Node\\CLSID" };
-    let st = AppState {
+    Ok(AppState {
         sid: sid.clone(),
         hkcu_sync: check_hkcu_sync(&sid),
         arch,
@@ -1094,9 +1188,21 @@ fn headless_activate() -> i32 {
         clsid2: format!("{sid}\\{clsid}"), // same mapping the GUI uses; regscan skips it when hkcu_sync
         hklm_idm: match arch { Arch::X86 => "Software\\Internet Download Manager".into(), _ => "SOFTWARE\\Wow6432Node\\Internet Download Manager".into() },
         idm_path: find_idm(arch, &sid),
-    };
+    })
+}
+
+fn headless_activate() -> i32 {
+    let st = match headless_state() { Ok(s) => s, Err(e) => { log(&format!("[ERR] {e}")); return 1; } };
     match op_activate(&st, false) {
         Ok(_) => { log("[OK] activate re-applied"); 0 }
+        Err(e) => { log(&format!("[ERR] {e}")); 1 }
+    }
+}
+
+fn headless_patch() -> i32 {
+    let st = match headless_state() { Ok(s) => s, Err(e) => { log(&format!("[ERR] {e}")); return 1; } };
+    match op_patch(&st) {
+        Ok(m) => { log(&format!("[OK] {m}")); 0 }
         Err(e) => { log(&format!("[ERR] {e}")); 1 }
     }
 }
@@ -1106,6 +1212,7 @@ fn run_headless() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("/act") => headless_activate(),
+        Some("/patch") => headless_patch(),
         Some("/task") => {
             let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => { eprintln!("current_exe failed"); return 1; } };
             // user-level task: no UAC at registration or at run; StartWhenAvailable catches a missed 12:00
@@ -1129,7 +1236,7 @@ fn run_headless() -> i32 {
                 Err(e) => { eprintln!("schtasks failed: {e}"); 1 }
             }
         }
-        Some(a) => { eprintln!("Unknown argument: {a}\nUsage: /act | /task | /untask"); 1 }
+        Some(a) => { eprintln!("Unknown argument: {a}\nUsage: /act | /patch | /task | /untask"); 1 }
         None => 2, // no args -> launch GUI
     }
 }
