@@ -748,6 +748,9 @@ fn seed_schedule(st: &AppState) {
         if reg_dword(root, path, "tvfrdt").unwrap_or(0) < now + 300 * DAY {
             let _ = reg_set_dword(root, path, "tvfrdt", now + 3650 * DAY);
         }
+        // launch counter: once it passes 12, IDM re-validates the serial on every 3rd start
+        // (the download path starts at 6), so a random serial would be flagged again
+        let _ = reg_set_dword(root, path, "radxcnt", 0);
     }
 }
 

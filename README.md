@@ -93,6 +93,11 @@ flowchart TD
     E[task every 30 days] --> D
 ```
 
+- **Freeze / Activate** pre-create all five keys (with their `CURRENT_USER` / `MACHINE` variants) and set a deny entry for `Everyone`, owner `S-1-0-0`. Every `RegSetValueExW` from IDM then fails, so `Model`/`Therad` never advance; the denied read also pushes IDM onto the `ACCESS_DENIED` branch, which starts the trial at day 1.
+- **`/act`** keeps an existing registration block instead of re-rolling the serial, pushes `ptrk_scdt` to now + 60 days whenever it is less than 45 days away, and resets `radxcnt`. Once the launch counter passes 12, IDM re-validates the serial on every third start, so a random serial would be flagged again.
+- **Reset** gives the key back to `Administrators` and `Everyone` (needs the elevated GUI process and `SeTakeOwnership`), then deletes it. IDM restarts itself over DCOM as soon as its CLSID keys are touched and holds them open, so the delete is retried after `taskkill` in a loop of 3; `{07999AC3-…}` usually comes back on its own with `Therad = 1`.
+- Because the check still runs — `radxcnt` keeps incrementing and `LstCheck` is rewritten — the counter lock and the schedule window are what keep IDM quiet. A machine offline for more than 60 days with the task not running lets `ptrk_scdt` expire and the verification branch run.
+
 ### Verified on
 
 `IDMan.exe` 6.43b20 (x86), Windows 10 22H2. The routine was located at `0x4e0a0`–`0x4e61c` of that build; the `MACHINE` / `CURRENT_USER` variants come from an obfuscated literal at `0x12f5c0` (XOR `0x12`, format `%s{%s}`). Addresses shift between IDM builds, the CLSID literals and value names have not so far.
