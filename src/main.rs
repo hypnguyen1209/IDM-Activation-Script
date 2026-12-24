@@ -961,26 +961,42 @@ fn res_entries(d: &[u8], rsrc_raw: usize, dir_off: usize) -> Option<Vec<(u32, bo
     Some(out)
 }
 
-// resource id of the RT_DIALOG template containing one of DIALOG_TITLES
-fn dialog_id(d: &[u8], pe: &Pe) -> Option<u32> {
-    let (rsrc_raw, _) = pe.span(b".rsrc")?;
+// resource ids whose templates carry one of the markers:
+//   RT_DIALOG (5)  the registration dialog (DIALOG_TITLES)
+//   RT_HTML  (23)  the "N days left" purchase page (trial expired / serial blocked)
+fn dialog_ids(d: &[u8], pe: &Pe) -> Vec<u32> {
+    let Some((rsrc_raw, _)) = pe.span(b".rsrc") else { return Vec::new() };
     let needles: Vec<Vec<u8>> = DIALOG_TITLES.iter().map(|t| t.encode_utf16().flat_map(|c| c.to_le_bytes()).collect()).collect();
-    for (typ, is_dir, toff) in res_entries(d, rsrc_raw, 0)? {
-        if typ != 5 || !is_dir { continue; }
-        for (id, is_dir2, roff) in res_entries(d, rsrc_raw, toff as usize)? {
+    let html_marker = b"daysLeftText";
+    let mut ids = Vec::new();
+    let mut walk = |typ: u32, is_html: bool, id: u32, body: &[u8]| {
+        let hit = if is_html {
+            body.windows(html_marker.len()).any(|w| w == html_marker)
+        } else {
+            needles.iter().any(|n| body.windows(n.len()).any(|w| w == n.as_slice()))
+        };
+        if hit && !ids.contains(&id) { ids.push(id); }
+        let _ = typ;
+    };
+    let Some(root) = res_entries(d, rsrc_raw, 0) else { return ids };
+    for (typ, is_dir, toff) in root {
+        if (typ != 5 && typ != 23) || !is_dir { continue; }
+        let Some(l1) = res_entries(d, rsrc_raw, toff as usize) else { continue };
+        for (id, is_dir2, roff) in l1 {
             if !is_dir2 { continue; }
-            for (_, is_dir3, loff) in res_entries(d, rsrc_raw, roff as usize)? {
+            let Some(l2) = res_entries(d, rsrc_raw, roff as usize) else { continue };
+            for (_, is_dir3, loff) in l2 {
                 if is_dir3 { continue; }
                 let p = rsrc_raw + loff as usize;
                 let (Some(rva), Some(size)) = (u32_le(d, p), u32_le(d, p + 4)) else { continue; };
                 let Some(off) = pe.off_of_rva(rva) else { continue; };
                 if let Some(b) = d.get(off..off + size as usize) {
-                    if needles.iter().any(|n| b.windows(n.len()).any(|w| w == n.as_slice())) { return Some(id); }
+                    walk(typ, typ == 23, id, b);
                 }
             }
         }
     }
-    None
+    ids
 }
 
 // first byte of the function that contains `off`: the byte after the nearest CC run
@@ -1028,52 +1044,63 @@ fn pe_checksum(d: &[u8], ck_off: usize) -> Option<u32> {
 // file offsets of the DoModal calls that show the registration dialog
 fn find_dialog_sites(d: &[u8], pe: &Pe) -> Option<Vec<usize>> {
     let (text_off, text_len) = pe.span(b".text")?;
-    let id = dialog_id(d, pe)?;
-    let push = [0x68u8, id as u8, (id >> 8) as u8, (id >> 16) as u8, (id >> 24) as u8];
-    let mut best: Vec<usize> = Vec::new();
-    let mut p = text_off;
-    while p + 5 + 21 < text_off + text_len {
-        if d[p..p + 5] == push {
-            // the constructor: enclosing function of this push, only if a call follows it
-            let has_call = (p + 5..(p + 21).min(text_off + text_len - 5)).any(|q| d[q] == 0xE8);
-            if has_call {
-                if let Some(st) = fn_start(d, p) {
-                    if let Some(ctor) = pe.va_of_off(st) {
-                        // callers of the constructor, then the next call in the same function: DoModal
-                        let mut sites: Vec<usize> = Vec::new();
-                        let mut modal: Option<u32> = None;
-                        let mut q = text_off;
-                        while q + 5 < text_off + text_len {
-                            if d[q] == 0xE8 && rel32_target(d, q, pe) == Some(ctor) {
-                                let mut r = q + 5;
-                                let end = (q + 0x200).min(text_off + text_len - 5);
-                                while r < end {
-                                    if d[r..r + 5] == PATCH_BYTES { sites.push(r); break; }
-                                    if d[r] == 0xE8 {
-                                        if let Some(t) = rel32_target(d, r, pe) {
-                                            if t != ctor {
-                                                match modal {
-                                                    None => { modal = Some(t); sites.push(r); }
-                                                    Some(m) if m == t => sites.push(r),
-                                                    _ => {}
-                                                }
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    r += 1;
-                                }
+    let ids = dialog_ids(d, pe);
+    if ids.is_empty() { return None; }
+    let mut all: Vec<usize> = Vec::new();
+    for id in ids {
+        // the constructor: enclosing function of a push of the resource id, with a call right after
+        // (mini "push imm8" for ids below 0x80, "push imm32" otherwise)
+        let mut pushes: Vec<Vec<u8>> = vec![vec![0x68u8, id as u8, (id >> 8) as u8, (id >> 16) as u8, (id >> 24) as u8]];
+        if id < 0x80 { pushes.push(vec![0x6Au8, id as u8]); }
+        let mut ctors: Vec<u32> = Vec::new();
+        for push in &pushes {
+            let mut p = text_off;
+            while p + push.len() + 16 < text_off + text_len {
+                if d[p..p + push.len()] == push[..] {
+                    let has_call = (p + push.len()..(p + push.len() + 16).min(text_off + text_len - 5)).any(|q| d[q] == 0xE8);
+                    if has_call {
+                        if let Some(st) = fn_start(d, p) {
+                            if let Some(ctor) = pe.va_of_off(st) {
+                                if !ctors.contains(&ctor) { ctors.push(ctor); }
                             }
-                            q += 1;
                         }
-                        if sites.len() > best.len() { best = sites; }
                     }
                 }
+                p += 1;
             }
         }
-        p += 1;
+        for ctor in ctors {
+            // callers of the constructor, then the next call in the same function: DoModal
+            let mut sites: Vec<usize> = Vec::new();
+            let mut modal: Option<u32> = None;
+            let mut q = text_off;
+            while q + 5 < text_off + text_len {
+                if d[q] == 0xE8 && rel32_target(d, q, pe) == Some(ctor) {
+                    let mut r = q + 5;
+                    let end = (q + 0x200).min(text_off + text_len - 5);
+                    while r < end {
+                        if d[r..r + 5] == PATCH_BYTES { sites.push(r); break; }
+                        if d[r] == 0xE8 {
+                            if let Some(t) = rel32_target(d, r, pe) {
+                                if t != ctor {
+                                    match modal {
+                                        None => { modal = Some(t); sites.push(r); }
+                                        Some(m) if m == t => sites.push(r),
+                                        _ => {}
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        r += 1;
+                    }
+                }
+                q += 1;
+            }
+            for s in sites { if !all.contains(&s) { all.push(s); } }
+        }
     }
-    if best.is_empty() { None } else { Some(best) }
+    if all.is_empty() { None } else { Some(all) }
 }
 
 fn op_patch(st: &AppState) -> Result<String, String> {
