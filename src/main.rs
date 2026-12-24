@@ -1360,11 +1360,15 @@ const TASK_NAME: &str = r"IAS-RS Activation";
 fn log(msg: &str) {
     let sr = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let line = format!("{} {msg}\n", Local::now().format("%Y-%m-%d %H:%M:%S"));
-    let sys = format!("{sr}\\Temp\\ias-rs.log");
-    if std::fs::write(&sys, &line).is_err() {
-        // non-elevated /act can't write C:\Windows\Temp; fall back to the user's %TEMP%
-        if let Ok(t) = std::env::var("TEMP") { let _ = std::fs::write(format!("{t}\\ias-rs.log"), line); }
-    }
+    // append: /act logs twice (activation, then patch).
+    // %TEMP% first: a file created in C:\Windows\Temp by the elevated task is not readable by the user
+    let write = |path: String, text: &str| -> bool {
+        std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .map_or(false, |mut f| std::io::Write::write_all(&mut f, text.as_bytes()).is_ok())
+    };
+    let mut ok = false;
+    if let Ok(t) = std::env::var("TEMP") { ok = write(format!("{t}\\ias-rs.log"), &line); }
+    if !ok { write(format!("{sr}\\Temp\\ias-rs.log"), &line); }
 }
 
 fn headless_state() -> Result<AppState, String> {
@@ -1387,7 +1391,16 @@ fn headless_state() -> Result<AppState, String> {
 fn headless_activate() -> i32 {
     let st = match headless_state() { Ok(s) => s, Err(e) => { log(&format!("[ERR] {e}")); return 1; } };
     match op_activate(&st, false) {
-        Ok(_) => { log("[OK] activate re-applied"); 0 }
+        Ok(_) => {
+            log("[OK] activate re-applied");
+            // an IDM self-update replaces the exe and drops the patch, so re-apply it here.
+            // a non-elevated run cannot write Program Files: log it and keep the activation result
+            match op_patch(&st) {
+                Ok(m) => log(&format!("[OK] {m}")),
+                Err(e) => log(&format!("[WARN] patch: {e}")),
+            }
+            0
+        }
         Err(e) => { log(&format!("[ERR] {e}")); 1 }
     }
 }
@@ -1408,12 +1421,14 @@ fn run_headless() -> i32 {
         Some("/patch") => headless_patch(),
         Some("/task") => {
             let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => { eprintln!("current_exe failed"); return 1; } };
-            // user-level task: no UAC at registration or at run; StartWhenAvailable catches a missed 12:00
+            // highest privileges so /act can also rewrite IDMan.exe; no UAC prompt at run time.
+            // StartWhenAvailable catches a missed 12:00
             let script = format!(
                 "Register-ScheduledTask -TaskName '{TASK_NAME}' -Force \
                  -Trigger (New-ScheduledTaskTrigger -Daily -DaysInterval 30 -At '12:00') \
                  -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) \
-                 -Action (New-ScheduledTaskAction -Execute '{}' -Argument '/act')",
+                 -Action (New-ScheduledTaskAction -Execute '{}' -Argument '/act') \
+                 -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest)",
                 exe.display()
             );
             match Command::new("powershell").args(["-NoProfile", "-Command", &script]).output() {
