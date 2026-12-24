@@ -1015,6 +1015,74 @@ fn rel32_target(d: &[u8], call_off: usize, pe: &Pe) -> Option<u32> {
     Some((pe.va_of_off(call_off)? as i64 + 5 + rel as i64) as u32)
 }
 
+// The "IDM is corrupt" message is stored XOR-encoded with a single byte key in
+// .data; scan for one of its known strings.
+const DAMAGE_PHRASE: &[u8] = b"The main IDM executive file is damaged";
+// mov eax,1; ret — the dialog builder returns 1 ("Continue downloading") without
+// ever showing the dialog
+const DAMAGE_PATCH: [u8; 6] = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+
+fn find_xor_string(d: &[u8], phrase: &[u8]) -> Option<usize> {
+    let first = phrase[0];
+    let n = phrase.len();
+    let mut i = 0;
+    while i + n <= d.len() {
+        let k = d[i] ^ first;
+        if k != 0 && d[i..i + n].iter().zip(phrase).all(|(b, c)| (b ^ k) == *c) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// nearest function start whose VA is 16-byte aligned: jump tables inside a
+// function also emit runs of int3, so the plain CC scan stops too early
+fn fn_start_aligned(d: &[u8], pe: &Pe, off: usize) -> Option<usize> {
+    let lo = off.saturating_sub(0x2000);
+    let mut j = off.checked_sub(1)?;
+    while j > lo {
+        if d[j] == 0xCC && d.get(j + 1) != Some(&0xCC) {
+            let st = j + 1;
+            if pe.va_of_off(st).map_or(false, |v| v % 16 == 0) { return Some(st); }
+            j -= 1;
+            continue;
+        }
+        j -= 1;
+    }
+    None
+}
+
+// entry of the "IDM is corrupt" dialog builder, found from the encoded caption:
+// string VA -> its push in the message selector -> the only call to that
+// selector, inside the builder -> aligned function start before the builder
+fn find_damage_site(d: &[u8], pe: &Pe) -> Option<usize> {
+    let (text_off, text_len) = pe.span(b".text")?;
+    let text_end = text_off + text_len;
+    let str_off = find_xor_string(d, DAMAGE_PHRASE)?;
+    let str_va = pe.va_of_off(str_off)?;
+    let mut push = vec![0x68u8];
+    push.extend_from_slice(&str_va.to_le_bytes());
+    let mut selector = None;
+    let mut p = text_off;
+    while p + push.len() <= text_end {
+        if d[p..p + push.len()] == push[..] {
+            selector = fn_start_aligned(d, pe, p).and_then(|st| pe.va_of_off(st));
+            if selector.is_some() { break; }
+        }
+        p += 1;
+    }
+    let selector = selector?;
+    let mut q = text_off;
+    while q + 5 <= text_end {
+        if d[q] == 0xE8 && rel32_target(d, q, pe) == Some(selector) {
+            return fn_start_aligned(d, pe, q);
+        }
+        q += 1;
+    }
+    None
+}
+
 // offset of the optional-header CheckSum field; IDM validates it and shows
 // "The main IDM executable file is damaged" when it does not match the file
 fn checksum_off(d: &[u8]) -> Option<usize> {
@@ -1110,28 +1178,37 @@ fn op_patch(st: &AppState) -> Result<String, String> {
     let data = std::fs::read(&st.idm_path).map_err(|e| format!("Cannot read IDMan.exe: {e}"))?;
     let pe = Pe::parse(&data).ok_or("IDMan.exe is not a valid PE image.")?;
     let sites = find_dialog_sites(&data, &pe).ok_or("Unsupported IDMan.exe build: the registration dialog was not found.")?;
+    let damage = find_damage_site(&data, &pe);
     let mut already = 0;
+    let mut total = 0;
     for &off in &sites {
         let cur = data.get(off..off + PATCH_BYTES.len()).ok_or("Unsupported IDMan.exe build: site out of range.")?;
         if cur == PATCH_BYTES { already += 1; }
         else if cur[0] != 0xE8 { return Err(format!("Unsupported IDMan.exe build: unexpected bytes at 0x{:x}.", pe.va_of_off(off).unwrap_or(0))); }
+        total += 1;
     }
-    let addrs: Vec<String> = sites.iter().filter_map(|&o| pe.va_of_off(o).map(|v| format!("0x{v:x}"))).collect();
+    if let Some(off) = damage {
+        if data.get(off..off + DAMAGE_PATCH.len()) == Some(&DAMAGE_PATCH[..]) { already += 1; }
+        total += 1;
+    }
+    let mut addrs: Vec<String> = sites.iter().filter_map(|&o| pe.va_of_off(o).map(|v| format!("0x{v:x}"))).collect();
+    if let Some(off) = damage { if let Some(va) = pe.va_of_off(off) { addrs.push(format!("0x{va:x}")); } }
     // keep the optional-header checksum valid, or IDM refuses to start ("IDMan.exe is damaged")
     let ck_off = checksum_off(&data).ok_or("IDMan.exe is not a valid PE image.")?;
     let stored_ck = u32_le(&data, ck_off).unwrap_or(0);
     let mut patched = data.clone();
     for &off in &sites { patched[off..off + PATCH_BYTES.len()].copy_from_slice(&PATCH_BYTES); }
+    if let Some(off) = damage { patched[off..off + DAMAGE_PATCH.len()].copy_from_slice(&DAMAGE_PATCH); }
     let want_ck = pe_checksum(&patched, ck_off).ok_or("IDMan.exe is not a valid PE image.")?;
-    let msg = if already == sites.len() && stored_ck == want_ck {
-        format!("IDMan.exe is already patched. ({} sites: {})", sites.len(), addrs.join(", "))
+    let msg = if already == total && stored_ck == want_ck {
+        format!("IDMan.exe is already patched. ({} sites: {})", total, addrs.join(", "))
     } else {
         let bak = st.idm_path.with_extension("exe.ias.bak");
         if !bak.exists() { std::fs::copy(&st.idm_path, &bak).map_err(|e| format!("Backup failed: {e}"))?; }
         patched[ck_off..ck_off + 4].copy_from_slice(&want_ck.to_le_bytes());
         std::fs::write(&st.idm_path, &patched).map_err(|e| format!("Write failed: {e}"))?;
-        let fixed = if already == sites.len() { "checksum repaired, " } else { "" };
-        format!("IDMan.exe patched! Registration nag is disabled ({fixed}{} sites: {}).\n\nOriginal backup: {}", sites.len(), addrs.join(", "), bak.display())
+        let fixed = if already == total { "checksum repaired, " } else { "" };
+        format!("IDMan.exe patched! Nags are disabled ({fixed}{} sites: {}).\n\nOriginal backup: {}", total, addrs.join(", "), bak.display())
     };
     if was_running { let _ = Command::new(&st.idm_path).spawn(); }
     Ok(msg)

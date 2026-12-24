@@ -26,6 +26,8 @@ A lightweight native Windows tool to activate and manage the trial of [Internet 
 | 2 | the constructor: the function that pushes that id (`push imm8` or `push imm32`) and calls the resource loader |
 | 3 | every caller of that constructor whose next call is `CDialog::DoModal` |
 
+There is a fifth patch for the **"IDM is corrupt"** dialog. Its text is not plain ASCII: it sits XOR-encoded in `.data` (key `0x3D`, caption `The main IDM executive file is damaged`). The tool decodes it by key trial, resolves the string's push in the message selector, the single call to that selector, and the aligned function start before it, then writes `mov eax,1; ret` (`B8 01 00 00 00 C3`) at the dialog builder — the builder returns 1 ("Continue downloading") and never shows the dialog. The patch is applied only when the anchor is found; on builds without it the tool still patches the five dialog sites.
+
 Each of those `DoModal` calls is replaced with `xor eax,eax` + three `nop`s, so the dialog never runs and the callers take their existing "cancelled" path. Both dialog classes are patched, so the purchase page cannot appear either. The license check itself is left alone — the dialog is what blocks `/d` and what nags. The PE header checksum is recomputed afterwards, because IDM checks it and refuses to start (`IDMan.exe is damaged`) when it does not match.
 
 The original is backed up once to `IDMan.exe.ias.bak` next to the exe; restore by renaming it back. IDM's own updater replaces the patched file, so keep updates disabled. Nothing else is touched: no registry keys, no serial, no scheduled task needed.
