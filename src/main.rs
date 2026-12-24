@@ -999,17 +999,6 @@ fn dialog_ids(d: &[u8], pe: &Pe) -> Vec<u32> {
     ids
 }
 
-// first byte of the function that contains `off`: the byte after the nearest CC run
-fn fn_start(d: &[u8], off: usize) -> Option<usize> {
-    let lo = off.saturating_sub(0x2000);
-    let mut j = off.checked_sub(1)?;
-    while j > lo {
-        if d[j] == 0xCC && d.get(j + 1) != Some(&0xCC) { return Some(j + 1); }
-        j -= 1;
-    }
-    None
-}
-
 fn rel32_target(d: &[u8], call_off: usize, pe: &Pe) -> Option<u32> {
     let rel = i32::from_le_bytes([*d.get(call_off + 1)?, *d.get(call_off + 2)?, *d.get(call_off + 3)?, *d.get(call_off + 4)?]);
     Some((pe.va_of_off(call_off)? as i64 + 5 + rel as i64) as u32)
@@ -1127,7 +1116,7 @@ fn find_dialog_sites(d: &[u8], pe: &Pe) -> Option<Vec<usize>> {
                 if d[p..p + push.len()] == push[..] {
                     let has_call = (p + push.len()..(p + push.len() + 16).min(text_off + text_len - 5)).any(|q| d[q] == 0xE8);
                     if has_call {
-                        if let Some(st) = fn_start(d, p) {
+                        if let Some(st) = fn_start_aligned(d, pe, p) {
                             if let Some(ctor) = pe.va_of_off(st) {
                                 if !ctors.contains(&ctor) { ctors.push(ctor); }
                             }
