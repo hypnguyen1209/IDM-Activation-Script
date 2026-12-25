@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "ias-rs"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "chrono",
  "embed-resource",
