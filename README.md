@@ -30,7 +30,7 @@ There is a fifth patch for the **"IDM is corrupt"** dialog. Its text is not plai
 
 Each of those `DoModal` calls is replaced with `xor eax,eax` + three `nop`s, so the dialog never runs and the callers take their existing "cancelled" path. Both dialog classes are patched, so the purchase page cannot appear either. The license check itself is left alone — the dialog is what blocks `/d` and what nags. The PE header checksum is recomputed afterwards, because IDM checks it and refuses to start (`IDMan.exe is damaged`) when it does not match.
 
-The original is backed up once to `IDMan.exe.ias.bak` next to the exe; restore by renaming it back. IDM's own updater replaces the patched file, so keep updates disabled. Nothing else is touched: no registry keys, no serial, no scheduled task needed.
+The original is backed up once to `IDMan.exe.ias.bak` next to the exe; restore by renaming it back. IDM's own updater replaces the patched file — the hourly `/patch` guard (see below) re-applies the patch within the hour. Nothing else is touched: no registry keys, no serial.
 
 If a future build changes both dialog strings and the tool reports *the registration dialog was not found*, the site list can be re-derived with a debugger (x64dbg, attach `IDMan.exe`, break on `DialogBoxIndirectParamW`, walk the return addresses back to the `call` that shows the registration dialog, then check its caller's `push <dialog id>`): add the resource title to `DIALOG_TITLES` and the tool finds the rest again.
 
@@ -40,14 +40,16 @@ ias-rs.exe /patch    apply the binary patch headless
 
 ## Scheduled re-activation (headless, no UAC)
 
-IDM 6.42b3+ periodically re-checks the serial and re-arms its nag through freshly generated registry keys. Register a Task Scheduler job that repeats every 30 days (runs at 12:00, also fires if the PC was off at that time):
+IDM 6.42b3+ periodically re-checks the serial and re-arms its nag through freshly generated registry keys, and IDM's self-updater can replace the patched `IDMan.exe` at any time. Register two Task Scheduler jobs:
 
 ```text
-ias-rs.exe /task     register the job (runs "ias-rs.exe /act" headless, which also re-applies the patch)
-ias-rs.exe /untask   remove it
+ias-rs.exe /task     register the jobs (runs "ias-rs.exe /act" every 30 days and "ias-rs.exe /patch" every hour)
+ias-rs.exe /untask   remove them
 ```
 
-`/act` re-locks the new IDM CLSID keys, re-applies the registration and re-applies the `IDMan.exe` patch (an IDM self-update replaces the exe and drops it) without any UAC prompt; it appends its result lines to `%TEMP%\ias-rs.log`. An existing serial is kept and its 60-day re-check window is pushed forward, so the serial is not re-rolled on every run. Use the GUI **Activate** once (elevated) for the initial full activation.
+`/act` re-locks the new IDM CLSID keys, re-applies the registration and re-applies the `IDMan.exe` patch without any UAC prompt; it appends its result lines to `%TEMP%\ias-rs.log`. An existing serial is kept and its 60-day re-check window is pushed forward, so the serial is not re-rolled on every run. Use the GUI **Activate** once (elevated) for the initial full activation.
+
+`/patch` runs hourly (task `IAS-RS Patch Guard`) and restores the patch within the hour after an IDM self-update. When the file is already patched it returns without stopping a running IDM, so the guard is silent during normal use; when it does patch (`IDMan.exe` was replaced) it restarts IDM if it was open.
 
 ## How IDM re-checks the license
 

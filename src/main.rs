@@ -1162,8 +1162,6 @@ fn find_dialog_sites(d: &[u8], pe: &Pe) -> Option<Vec<usize>> {
 
 fn op_patch(st: &AppState) -> Result<String, String> {
     if !st.idm_path.exists() { return Err("IDM [Internet Download Manager] is not installed.\n\nDownload it from internetdownloadmanager.com".into()); }
-    let was_running = is_idm_running();
-    if was_running { kill_idm(); }
     let data = std::fs::read(&st.idm_path).map_err(|e| format!("Cannot read IDMan.exe: {e}"))?;
     let pe = Pe::parse(&data).ok_or("IDMan.exe is not a valid PE image.")?;
     let sites = find_dialog_sites(&data, &pe).ok_or("Unsupported IDMan.exe build: the registration dialog was not found.")?;
@@ -1189,16 +1187,18 @@ fn op_patch(st: &AppState) -> Result<String, String> {
     for &off in &sites { patched[off..off + PATCH_BYTES.len()].copy_from_slice(&PATCH_BYTES); }
     if let Some(off) = damage { patched[off..off + DAMAGE_PATCH.len()].copy_from_slice(&DAMAGE_PATCH); }
     let want_ck = pe_checksum(&patched, ck_off).ok_or("IDMan.exe is not a valid PE image.")?;
-    let msg = if already == total && stored_ck == want_ck {
-        format!("IDMan.exe is already patched. ({} sites: {})", total, addrs.join(", "))
-    } else {
-        let bak = st.idm_path.with_extension("exe.ias.bak");
-        if !bak.exists() { std::fs::copy(&st.idm_path, &bak).map_err(|e| format!("Backup failed: {e}"))?; }
-        patched[ck_off..ck_off + 4].copy_from_slice(&want_ck.to_le_bytes());
-        std::fs::write(&st.idm_path, &patched).map_err(|e| format!("Write failed: {e}"))?;
-        let fixed = if already == total { "checksum repaired, " } else { "" };
-        format!("IDMan.exe patched! Nags are disabled ({fixed}{} sites: {}).\n\nOriginal backup: {}", total, addrs.join(", "), bak.display())
-    };
+    if already == total && stored_ck == want_ck {
+        return Ok(format!("IDMan.exe is already patched. ({} sites: {})", total, addrs.join(", ")));
+    }
+    // only stop IDM when the file is about to change; the hourly guard runs while IDM is open
+    let was_running = is_idm_running();
+    if was_running { kill_idm(); }
+    let bak = st.idm_path.with_extension("exe.ias.bak");
+    if !bak.exists() { std::fs::copy(&st.idm_path, &bak).map_err(|e| format!("Backup failed: {e}"))?; }
+    patched[ck_off..ck_off + 4].copy_from_slice(&want_ck.to_le_bytes());
+    std::fs::write(&st.idm_path, &patched).map_err(|e| format!("Write failed: {e}"))?;
+    let fixed = if already == total { "checksum repaired, " } else { "" };
+    let msg = format!("IDMan.exe patched! Nags are disabled ({fixed}{} sites: {}).\n\nOriginal backup: {}", total, addrs.join(", "), bak.display());
     if was_running { let _ = Command::new(&st.idm_path).spawn(); }
     Ok(msg)
 }
@@ -1422,6 +1422,7 @@ fn main() {
 // ══════════════════════════════════════════════════════════════════════════════
 
 const TASK_NAME: &str = r"IAS-RS Activation";
+const GUARD_TASK_NAME: &str = r"IAS-RS Patch Guard";
 
 fn log(msg: &str) {
     let sr = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -1489,26 +1490,36 @@ fn run_headless() -> i32 {
             let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => { eprintln!("current_exe failed"); return 1; } };
             // highest privileges so /act can also rewrite IDMan.exe; no UAC prompt at run time.
             // StartWhenAvailable catches a missed 12:00
+            // hourly /patch: an IDM self-update replaces the exe at any time, so heal it within the hour.
+            // /patch returns early when the file is already patched, so it does not disturb a running IDM.
             let script = format!(
                 "Register-ScheduledTask -TaskName '{TASK_NAME}' -Force \
                  -Trigger (New-ScheduledTaskTrigger -Daily -DaysInterval 30 -At '12:00') \
                  -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) \
-                 -Action (New-ScheduledTaskAction -Execute '{}' -Argument '/act') \
+                 -Action (New-ScheduledTaskAction -Execute '{exe}' -Argument '/act') \
+                 -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest); \
+                 Register-ScheduledTask -TaskName '{GUARD_TASK_NAME}' -Force \
+                 -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 60)) \
+                 -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) \
+                 -Action (New-ScheduledTaskAction -Execute '{exe}' -Argument '/patch') \
                  -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest)",
-                exe.display()
+                exe = exe.display()
             );
             match Command::new("powershell").args(["-NoProfile", "-Command", &script]).output() {
-                Ok(o) if o.status.success() => { println!("Task '{TASK_NAME}' created: runs every 30 days at 12:00 (user level, no UAC)."); 0 }
+                Ok(o) if o.status.success() => { println!("Tasks created: '{TASK_NAME}' every 30 days at 12:00, '{GUARD_TASK_NAME}' every hour (user level, no UAC)."); 0 }
                 Ok(o) => { eprintln!("Register-ScheduledTask failed: {}", String::from_utf8_lossy(&o.stderr)); 1 }
                 Err(e) => { eprintln!("powershell failed: {e}"); 1 }
             }
         }
         Some("/untask") => {
-            let out = Command::new("schtasks").args(["/Delete", "/TN", TASK_NAME, "/F"]).output();
-            match out {
-                Ok(_) => { println!("Task '{TASK_NAME}' deleted."); 0 }
-                Err(e) => { eprintln!("schtasks failed: {e}"); 1 }
+            for name in [TASK_NAME, GUARD_TASK_NAME] {
+                let out = Command::new("schtasks").args(["/Delete", "/TN", name, "/F"]).output();
+                match out {
+                    Ok(_) => println!("Task '{name}' deleted."),
+                    Err(e) => { eprintln!("schtasks failed: {e}"); return 1; }
+                }
             }
+            0
         }
         Some(a) => { eprintln!("Unknown argument: {a}\nUsage: /act | /patch | /task | /untask"); 1 }
         None => 2, // no args -> launch GUI
