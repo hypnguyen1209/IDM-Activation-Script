@@ -1160,6 +1160,208 @@ fn find_dialog_sites(d: &[u8], pe: &Pe) -> Option<Vec<usize>> {
     if all.is_empty() { None } else { Some(all) }
 }
 
+
+// ── MessageBoxW filter: leaves every dialog alone except "IDM is corrupt" ──
+// The dialog is a MessageBoxW built from strings that are not stored as plain
+// text in the exe (they come from a shared string cache), so call sites can't
+// be found by string anchors. Wrap all MessageBoxW calls in the exe with a
+// tiny stub that returns IDOK for that one caption and tail-jumps to the real
+// MessageBoxW otherwise. The stub lives in an appended ".ias" section and uses
+// only relative addressing / a runtime-computed IAT pointer, so it survives ASLR.
+
+fn align_up(x: u32, a: u32) -> u32 { (x.wrapping_add(a - 1)) & !(a - 1) }
+
+fn cstr_at(d: &[u8], off: usize) -> Option<&[u8]> {
+    let s = d.get(off..)?;
+    let n = s.iter().position(|&b| b == 0)?;
+    Some(&s[..n])
+}
+
+// VA (preferred, ImageBase + RVA) of the MessageBoxW import thunk (IAT slot)
+fn msgboxw_iat_va(d: &[u8], pe: &Pe) -> Option<u32> {
+    let peo = u32_le(d, 0x3c)? as usize;
+    if d.get(peo..peo + 4)? != b"PE\0\0" { return None; }
+    let opt_start = peo + 24;
+    let magic = u16_le(d, opt_start)?;
+    let dd = opt_start + if magic == 0x10b { 96 } else { 112 };
+    let imp_rva = u32_le(d, dd + 8)?;
+    if imp_rva == 0 { return None; }
+    let mut desc = pe.off_of_rva(imp_rva)?;
+    loop {
+        let oft = u32_le(d, desc)?;
+        let name = u32_le(d, desc + 12)?;
+        let ft = u32_le(d, desc + 16)?;
+        if oft == 0 && name == 0 && ft == 0 { break; }
+        if oft != 0 {
+            let mut i = 0u32;
+            loop {
+                let val = u32_le(d, pe.off_of_rva(oft + i * 4)?)?;
+                if val == 0 { break; }
+                if val & 0x8000_0000 == 0 {
+                    let hint = pe.off_of_rva(val)?;
+                    if cstr_at(d, hint + 2) == Some(b"MessageBoxW") {
+                        return Some(pe.base + ft + i * 4);
+                    }
+                }
+                i += 1;
+            }
+        }
+        desc += 20;
+    }
+    None
+}
+
+// all "call dword ptr [MessageBoxW IAT]" instruction offsets in .text
+fn msgboxw_call_sites(d: &[u8], pe: &Pe, iat_va: u32) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some((toff, tlen)) = pe.span(b".text") else { return out };
+    let mut pat = vec![0xFFu8, 0x15];
+    pat.extend_from_slice(&iat_va.to_le_bytes());
+    let mut p = toff;
+    while p + pat.len() <= toff + tlen {
+        if d[p..p + pat.len()] == pat[..] { out.push(p); }
+        p += 1;
+    }
+    out
+}
+
+
+// the loader applies the old HIGHLOW relocation of the replaced "call [IAT]"
+// operand on top of our rel32; clear that entry so the relative call stays intact
+fn neutralize_reloc(d: &mut Vec<u8>, pe: &Pe, target_rva: u32) -> bool {
+    let Some((roff, rlen)) = pe.span(b".reloc") else { return false };
+    let end = roff + rlen;
+    let mut p = roff;
+    let mut changed = false;
+    while p + 8 <= end {
+        let Some(page) = u32_le(d, p) else { break };
+        let size = u32_le(d, p + 4).unwrap_or(0) as usize;
+        if size < 8 || p + size > end { break; }
+        let n = (size - 8) / 2;
+        for i in 0..n {
+            let ep = p + 8 + i * 2;
+            let Some(e) = u16_le(d, ep) else { break };
+            let typ = e >> 12;
+            let off = (e & 0x0fff) as u32;
+            if typ == 3 && page.wrapping_add(off) == target_rva {
+                d[ep..ep + 2].copy_from_slice(&0u16.to_le_bytes());
+                changed = true;
+            }
+        }
+        p += size;
+    }
+    changed
+}
+
+// x86 stub: if caption == UTF-16 "IDM is corrupt" return 1 (IDOK); else jump
+// through the runtime IAT pointer for MessageBoxW.
+fn msgbox_filter_stub(stub_va: u32, iat_va: u32) -> Vec<u8> {
+    let mut c: Vec<u8> = Vec::new();
+    let mut jmp_pass: Vec<usize> = Vec::new();
+    c.extend_from_slice(&[0x8B, 0x44, 0x24, 0x0C]);        // mov eax, [esp+12] (caption)
+    c.extend_from_slice(&[0x85, 0xC0]);                    // test eax, eax
+    c.extend_from_slice(&[0x74, 0]); jmp_pass.push(c.len() - 1); // jz pass
+    let words: [(u8, u32); 7] = [
+        (0, 0x0044_0049), (4, 0x0020_004D), (8, 0x0073_0069), (12, 0x0063_0020),
+        (16, 0x0072_006F), (20, 0x0075_0072), (24, 0x0074_0070),
+    ];
+    for (off, val) in words {
+        if off == 0 { c.extend_from_slice(&[0x81, 0x38]); } else { c.extend_from_slice(&[0x81, 0x78, off]); }
+        c.extend_from_slice(&val.to_le_bytes());
+        c.extend_from_slice(&[0x75, 0]); jmp_pass.push(c.len() - 1); // jne pass
+    }
+    c.extend_from_slice(&[0x66, 0x83, 0x78, 0x1C, 0x00]);  // cmp word [eax+28], 0
+    c.extend_from_slice(&[0x75, 0]); jmp_pass.push(c.len() - 1); // jne pass
+    c.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]);  // mov eax, 1 (IDOK)
+    c.extend_from_slice(&[0xC2, 0x10, 0x00]);              // ret 0x10
+    let pass = c.len();
+    for pos in jmp_pass {
+        let rel = (pass as i64) - (pos as i64 + 1);
+        c[pos] = rel as i8 as u8;
+    }
+    let call_off = c.len();
+    c.extend_from_slice(&[0xE8, 0, 0, 0, 0]);              // call .next
+    c.push(0x5A);                                           // pop edx
+    let k = (iat_va as i64) - (stub_va as i64 + call_off as i64 + 5);
+    c.extend_from_slice(&[0x81, 0xC2]); c.extend_from_slice(&(k as i32).to_le_bytes()); // add edx, K
+    c.extend_from_slice(&[0xFF, 0x22]);                    // jmp dword ptr [edx]
+    c
+}
+
+// Append a new section ".ias" holding the stub; returns the stub's VA.
+fn append_stub_section(d: &mut Vec<u8>, pe: &Pe, stub: &[u8]) -> Option<u32> {
+    let peo = u32_le(d, 0x3c)? as usize;
+    let nsec = u16_le(d, peo + 6)? as usize;
+    let opt = u16_le(d, peo + 20)? as usize;
+    let opt_start = peo + 24;
+    let sec_align = u32_le(d, opt_start + 32)?;
+    let file_align = u32_le(d, opt_start + 36)?;
+    let first_raw = pe.sections.iter().map(|s| s.3).min()?;
+    let hdr_pos = peo + 24 + opt + nsec * 40;
+    if hdr_pos + 40 > first_raw as usize { return None; }
+    let max_end = pe.sections.iter().map(|(_, va, vsz, _, rsz)| va + (*vsz).max(*rsz)).max()?;
+    let new_rva = align_up(max_end, sec_align);
+    let new_raw = align_up(d.len() as u32, file_align);
+    let raw_size = align_up(stub.len() as u32, file_align);
+    if new_raw > d.len() as u32 { d.resize(new_raw as usize, 0); }
+    d.extend_from_slice(stub);
+    d.resize(new_raw as usize + raw_size as usize, 0);
+    // section header
+    let mut hdr = [0u8; 40];
+    hdr[..4].copy_from_slice(b".ias");
+    hdr[8..12].copy_from_slice(&(stub.len() as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&new_rva.to_le_bytes());
+    hdr[16..20].copy_from_slice(&raw_size.to_le_bytes());
+    hdr[20..24].copy_from_slice(&new_raw.to_le_bytes());
+    hdr[36..40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // code|execute|read
+    d[hdr_pos..hdr_pos + 40].copy_from_slice(&hdr);
+    // update NumberOfSections and SizeOfImage
+    d[peo + 6..peo + 8].copy_from_slice(&((nsec + 1) as u16).to_le_bytes());
+    let size_of_image = align_up(new_rva + stub.len() as u32, sec_align);
+    d[opt_start + 56..opt_start + 60].copy_from_slice(&size_of_image.to_le_bytes());
+    Some(pe.base + new_rva)
+}
+
+// returns number of MessageBoxW call sites wrapped (None when the import is absent)
+fn apply_msgbox_filter(d: &mut Vec<u8>, pe: &Pe) -> Option<usize> {
+    let iat_va = msgboxw_iat_va(d, pe)?;
+    let existing = pe.sections.iter().find(|(n, ..)| &n[..4] == b".ias").map(|(_, va, ..)| pe.base + va);
+    let mut sites = msgboxw_call_sites(d, pe, iat_va);
+    if sites.is_empty() {
+        if let Some(sv) = existing {
+            if let Some((toff, tlen)) = pe.span(b".text") {
+                for off in toff..toff + tlen - 6 {
+                    if d[off] == 0xE8 && d[off + 5] == 0x90 {
+                        let va = match pe.va_of_off(off) { Some(v) => v, None => continue };
+                        let rel = i32::from_le_bytes([d[off + 1], d[off + 2], d[off + 3], d[off + 4]]);
+                        if (va as i64 + 5 + rel as i64) as u32 == sv { sites.push(off); }
+                    }
+                }
+            }
+        }
+    }
+    if sites.is_empty() { return None; }
+    let stub_va = if let Some(v) = existing { v } else {
+        // placeholder first pass to know the VA, then build the real stub
+        let peo = u32_le(d, 0x3c)? as usize;
+        let opt_start = peo + 24;
+        let sec_align = u32_le(d, opt_start + 32)?;
+        let max_end = pe.sections.iter().map(|(_, va, vsz, _, rsz)| va + (*vsz).max(*rsz)).max()?;
+        let va = pe.base + align_up(max_end, sec_align);
+        let stub = msgbox_filter_stub(va, iat_va);
+        append_stub_section(d, pe, &stub)?
+    };
+    for &off in &sites {
+        let va = pe.va_of_off(off)?;
+        neutralize_reloc(d, pe, va - pe.base + 2);
+        let rel = (stub_va as i64) - (va as i64 + 5);
+        d[off] = 0xE8;
+        d[off + 1..off + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+        d[off + 5] = 0x90;
+    }
+    Some(sites.len())
+}
+
 fn op_patch(st: &AppState) -> Result<String, String> {
     if !st.idm_path.exists() { return Err("IDM [Internet Download Manager] is not installed.\n\nDownload it from internetdownloadmanager.com".into()); }
     let data = std::fs::read(&st.idm_path).map_err(|e| format!("Cannot read IDMan.exe: {e}"))?;
@@ -1186,9 +1388,11 @@ fn op_patch(st: &AppState) -> Result<String, String> {
     let mut patched = data.clone();
     for &off in &sites { patched[off..off + PATCH_BYTES.len()].copy_from_slice(&PATCH_BYTES); }
     if let Some(off) = damage { patched[off..off + DAMAGE_PATCH.len()].copy_from_slice(&DAMAGE_PATCH); }
+    let filter = apply_msgbox_filter(&mut patched, &pe);
     let want_ck = pe_checksum(&patched, ck_off).ok_or("IDMan.exe is not a valid PE image.")?;
-    if already == total && stored_ck == want_ck {
-        return Ok(format!("IDMan.exe is already patched. ({} sites: {})", total, addrs.join(", ")));
+    if patched == data && stored_ck == want_ck {
+        let f = filter.map(|n| format!(", {n} MessageBoxW sites filtered")).unwrap_or_default();
+        return Ok(format!("IDMan.exe is already patched. ({total} sites: {}){f}", addrs.join(", ")));
     }
     // only stop IDM when the file is about to change; the hourly guard runs while IDM is open
     let was_running = is_idm_running();
@@ -1198,7 +1402,8 @@ fn op_patch(st: &AppState) -> Result<String, String> {
     patched[ck_off..ck_off + 4].copy_from_slice(&want_ck.to_le_bytes());
     std::fs::write(&st.idm_path, &patched).map_err(|e| format!("Write failed: {e}"))?;
     let fixed = if already == total { "checksum repaired, " } else { "" };
-    let msg = format!("IDMan.exe patched! Nags are disabled ({fixed}{} sites: {}).\n\nOriginal backup: {}", total, addrs.join(", "), bak.display());
+    let f = filter.map(|n| format!(", {n} MessageBoxW sites filtered")).unwrap_or_default();
+    let msg = format!("IDMan.exe patched! Nags are disabled ({fixed}{} sites: {}{f}).\n\nOriginal backup: {}", total, addrs.join(", "), bak.display());
     if was_running { let _ = Command::new(&st.idm_path).spawn(); }
     Ok(msg)
 }
