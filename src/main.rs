@@ -1253,37 +1253,130 @@ fn neutralize_reloc(d: &mut Vec<u8>, pe: &Pe, target_rva: u32) -> bool {
     changed
 }
 
-// x86 stub: if caption == UTF-16 "IDM is corrupt" return 1 (IDOK); else jump
-// through the runtime IAT pointer for MessageBoxW.
-fn msgbox_filter_stub(stub_va: u32, iat_va: u32) -> Vec<u8> {
-    let mut c: Vec<u8> = Vec::new();
-    let mut jmp_pass: Vec<usize> = Vec::new();
-    c.extend_from_slice(&[0x8B, 0x44, 0x24, 0x0C]);        // mov eax, [esp+12] (caption)
-    c.extend_from_slice(&[0x85, 0xC0]);                    // test eax, eax
-    c.extend_from_slice(&[0x74, 0]); jmp_pass.push(c.len() - 1); // jz pass
-    let words: [(u8, u32); 7] = [
-        (0, 0x0044_0049), (4, 0x0020_004D), (8, 0x0073_0069), (12, 0x0063_0020),
-        (16, 0x0072_006F), (20, 0x0075_0072), (24, 0x0074_0070),
-    ];
-    for (off, val) in words {
-        if off == 0 { c.extend_from_slice(&[0x81, 0x38]); } else { c.extend_from_slice(&[0x81, 0x78, off]); }
-        c.extend_from_slice(&val.to_le_bytes());
-        c.extend_from_slice(&[0x75, 0]); jmp_pass.push(c.len() - 1); // jne pass
+// x86 stub: return 1 (IDOK) for the two known nags and tail-jump through the
+// runtime IAT pointer for MessageBoxW otherwise:
+//   1. caption == "IDM is corrupt"
+//   2. text contains "fake Serial Number"
+fn emit_jcc32(c: &mut Vec<u8>, op2: u8, fix: &mut Vec<(usize, u8)>, lbl: u8) {
+    c.extend_from_slice(&[0x0F, op2, 0, 0, 0, 0]);
+    fix.push((c.len() - 4, lbl));
+}
+
+fn emit_jmp32(c: &mut Vec<u8>, fix: &mut Vec<(usize, u8)>, lbl: u8) {
+    c.push(0xE9);
+    c.extend_from_slice(&[0, 0, 0, 0]);
+    fix.push((c.len() - 4, lbl));
+}
+
+fn emit_cmp_dword(c: &mut Vec<u8>, reg: u8, off: usize, v: u32) {
+    // reg: 0 = eax, 1 = ecx; cmp dword ptr [reg+off], imm32
+    let modrm = if reg == 0 { 0x38 } else { 0x39 };
+    if off == 0 {
+        c.extend_from_slice(&[0x81, modrm]);
+    } else {
+        c.extend_from_slice(&[0x81, modrm + 0x40, off as u8]);
     }
-    c.extend_from_slice(&[0x66, 0x83, 0x78, 0x1C, 0x00]);  // cmp word [eax+28], 0
-    c.extend_from_slice(&[0x75, 0]); jmp_pass.push(c.len() - 1); // jne pass
-    c.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]);  // mov eax, 1 (IDOK)
-    c.extend_from_slice(&[0xC2, 0x10, 0x00]);              // ret 0x10
-    let pass = c.len();
-    for pos in jmp_pass {
-        let rel = (pass as i64) - (pos as i64 + 1);
-        c[pos] = rel as i8 as u8;
+    c.extend_from_slice(&v.to_le_bytes());
+}
+
+fn emit_cmp_word(c: &mut Vec<u8>, reg: u8, off: usize, v: u16) {
+    let modrm = if reg == 0 { 0x38 } else { 0x39 };
+    if off == 0 {
+        c.extend_from_slice(&[0x66, 0x81, modrm]);
+    } else {
+        c.extend_from_slice(&[0x66, 0x81, modrm + 0x40, off as u8]);
+    }
+    c.extend_from_slice(&v.to_le_bytes());
+}
+
+// exact match of a NUL-terminated UTF-16 string at [reg]; jumps to fail on mismatch
+fn emit_cmp_str(c: &mut Vec<u8>, reg: u8, s: &str, fix: &mut Vec<(usize, u8)>, fail: u8) {
+    let mut bytes: Vec<u8> = s.encode_utf16().flat_map(|ch| ch.to_le_bytes()).collect();
+    bytes.extend_from_slice(&[0, 0]);
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let v = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        emit_cmp_dword(c, reg, i, v);
+        emit_jcc32(c, 0x85, fix, fail);
+        i += 4;
+    }
+    if i + 2 <= bytes.len() {
+        let v = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        emit_cmp_word(c, reg, i, v);
+        emit_jcc32(c, 0x85, fix, fail);
+    }
+}
+
+// substring match of a UTF-16 needle at [reg]; jumps to fail on mismatch
+fn emit_cmp_substr(c: &mut Vec<u8>, reg: u8, s: &str, fix: &mut Vec<(usize, u8)>, fail: u8) {
+    let bytes: Vec<u8> = s.encode_utf16().flat_map(|ch| ch.to_le_bytes()).collect();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let v = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        emit_cmp_dword(c, reg, i, v);
+        emit_jcc32(c, 0x85, fix, fail);
+        i += 4;
+    }
+    if i + 2 <= bytes.len() {
+        let v = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        emit_cmp_word(c, reg, i, v);
+        emit_jcc32(c, 0x85, fix, fail);
+    }
+}
+
+fn msgbox_filter_stub(stub_va: u32, iat_va: u32) -> Vec<u8> {
+    const PASS: u8 = 0;
+    const CHECK2: u8 = 1;
+    const SCAN: u8 = 2;
+    const CAND: u8 = 3;
+    const ADVANCE: u8 = 4;
+    let mut c: Vec<u8> = Vec::new();
+    let mut fix: Vec<(usize, u8)> = Vec::new();
+    let mut labels = [usize::MAX; 5];
+
+    // 1) caption == "IDM is corrupt" -> OK
+    c.extend_from_slice(&[0x8B, 0x44, 0x24, 0x0C]); // mov eax,[esp+12] (caption)
+    c.extend_from_slice(&[0x85, 0xC0]);             // test eax,eax
+    emit_jcc32(&mut c, 0x84, &mut fix, CHECK2);
+    emit_cmp_str(&mut c, 0, "IDM is corrupt", &mut fix, CHECK2);
+    c.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax,1 (IDOK)
+    c.extend_from_slice(&[0xC2, 0x10, 0x00]);             // ret 0x10
+
+    // 2) text contains "fake Serial Number" -> OK
+    labels[CHECK2 as usize] = c.len();
+    c.extend_from_slice(&[0x8B, 0x4C, 0x24, 0x08]); // mov ecx,[esp+8] (text)
+    c.extend_from_slice(&[0x85, 0xC9]);             // test ecx,ecx
+    emit_jcc32(&mut c, 0x84, &mut fix, PASS);
+    labels[SCAN as usize] = c.len();
+    c.extend_from_slice(&[0x66, 0x8B, 0x01]);       // mov ax,[ecx]
+    c.extend_from_slice(&[0x66, 0x85, 0xC0]);       // test ax,ax
+    emit_jcc32(&mut c, 0x84, &mut fix, PASS);       // end of string
+    c.extend_from_slice(&[0x66, 0x83, 0xF8, 0x66]); // cmp ax,'f'
+    emit_jcc32(&mut c, 0x84, &mut fix, CAND);
+    c.extend_from_slice(&[0x83, 0xC1, 0x02]);       // add ecx,2
+    emit_jmp32(&mut c, &mut fix, SCAN);
+
+    labels[CAND as usize] = c.len();
+    emit_cmp_substr(&mut c, 1, "fake Serial Number", &mut fix, ADVANCE);
+    c.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax,1
+    c.extend_from_slice(&[0xC2, 0x10, 0x00]);             // ret 0x10
+
+    labels[ADVANCE as usize] = c.len();
+    c.extend_from_slice(&[0x83, 0xC1, 0x02]);       // add ecx,2
+    emit_jmp32(&mut c, &mut fix, SCAN);
+
+    labels[PASS as usize] = c.len();
+    for (pos, lbl) in fix {
+        let tgt = labels[lbl as usize];
+        let rel = tgt as i64 - (pos as i64 + 4);
+        c[pos..pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
     }
     let call_off = c.len();
     c.extend_from_slice(&[0xE8, 0, 0, 0, 0]);              // call .next
     c.push(0x5A);                                           // pop edx
     let k = (iat_va as i64) - (stub_va as i64 + call_off as i64 + 5);
-    c.extend_from_slice(&[0x81, 0xC2]); c.extend_from_slice(&(k as i32).to_le_bytes()); // add edx, K
+    c.extend_from_slice(&[0x81, 0xC2]);
+    c.extend_from_slice(&(k as i32).to_le_bytes());        // add edx, K
     c.extend_from_slice(&[0xFF, 0x22]);                    // jmp dword ptr [edx]
     c
 }
@@ -1326,32 +1419,53 @@ fn append_stub_section(d: &mut Vec<u8>, pe: &Pe, name: &[u8], stub: &[u8]) -> Op
 // returns number of MessageBoxW call sites wrapped (None when the import is absent)
 fn apply_msgbox_filter(d: &mut Vec<u8>, pe: &Pe) -> Option<usize> {
     let iat_va = msgboxw_iat_va(d, pe)?;
-    let existing = pe.sections.iter().find(|(n, ..)| &n[..4] == b".ias").map(|(_, va, ..)| pe.base + va);
+    let existing = pe.sections.iter().find(|(n, ..)| &n[..4] == b".ias" && n[4] != b'2')
+        .map(|(_, va, vsz, raw, rsz)| (pe.base + va, *vsz, *raw, *rsz));
     let mut sites = msgboxw_call_sites(d, pe, iat_va);
     if sites.is_empty() {
-        if let Some(sv) = existing {
+        if let Some((sv, vsz, _, _)) = existing {
             if let Some((toff, tlen)) = pe.span(b".text") {
                 for off in toff..toff + tlen - 6 {
                     if d[off] == 0xE8 && d[off + 5] == 0x90 {
                         let va = match pe.va_of_off(off) { Some(v) => v, None => continue };
                         let rel = i32::from_le_bytes([d[off + 1], d[off + 2], d[off + 3], d[off + 4]]);
-                        if (va as i64 + 5 + rel as i64) as u32 == sv { sites.push(off); }
+                        let t = (va as i64 + 5 + rel as i64) as u32;
+                        if t >= sv && t < sv + vsz { sites.push(off); }
                     }
                 }
             }
         }
     }
     if sites.is_empty() { return None; }
-    let stub_va = if let Some(v) = existing { v } else {
-        // placeholder first pass to know the VA, then build the real stub
+    let stub_va = if let Some((sv, _, _, _)) = existing { sv } else {
         let peo = u32_le(d, 0x3c)? as usize;
         let opt_start = peo + 24;
         let sec_align = u32_le(d, opt_start + 32)?;
         let max_end = pe.sections.iter().map(|(_, va, vsz, _, rsz)| va + (*vsz).max(*rsz)).max()?;
-        let va = pe.base + align_up(max_end, sec_align);
-        let stub = msgbox_filter_stub(va, iat_va);
-        append_stub_section(d, pe, b".ias", &stub)?
+        pe.base + align_up(max_end, sec_align)
     };
+    let stub = msgbox_filter_stub(stub_va, iat_va);
+    if let Some((_, _, raw, rsz)) = existing {
+        if stub.len() > rsz as usize { return None; }
+        // rebuild the stub in place so an already-patched exe picks up new filters
+        let peo = u32_le(d, 0x3c)? as usize;
+        let opt = u16_le(d, peo + 20)? as usize;
+        let nsec = u16_le(d, peo + 6)? as usize;
+        let mut hdr_pos = peo + 24 + opt;
+        let mut idx = 0usize;
+        while idx < nsec {
+            let mut nm = [0u8; 8];
+            nm.copy_from_slice(d.get(hdr_pos..hdr_pos + 8)?);
+            if &nm[..4] == b".ias" && nm[4] != b'2' { break; }
+            hdr_pos += 40;
+            idx += 1;
+        }
+        if idx == nsec { return None; }
+        d[raw as usize..raw as usize + stub.len()].copy_from_slice(&stub);
+        d[hdr_pos + 8..hdr_pos + 12].copy_from_slice(&(stub.len() as u32).to_le_bytes());
+    } else {
+        append_stub_section(d, pe, b".ias", &stub)?;
+    }
     for &off in &sites {
         let va = pe.va_of_off(off)?;
         neutralize_reloc(d, pe, va - pe.base + 2);
