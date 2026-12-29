@@ -1288,8 +1288,8 @@ fn msgbox_filter_stub(stub_va: u32, iat_va: u32) -> Vec<u8> {
     c
 }
 
-// Append a new section ".ias" holding the stub; returns the stub's VA.
-fn append_stub_section(d: &mut Vec<u8>, pe: &Pe, stub: &[u8]) -> Option<u32> {
+// Append a new section holding the stub; returns the stub's VA.
+fn append_stub_section(d: &mut Vec<u8>, pe: &Pe, name: &[u8], stub: &[u8]) -> Option<u32> {
     let peo = u32_le(d, 0x3c)? as usize;
     let nsec = u16_le(d, peo + 6)? as usize;
     let opt = u16_le(d, peo + 20)? as usize;
@@ -1307,8 +1307,9 @@ fn append_stub_section(d: &mut Vec<u8>, pe: &Pe, stub: &[u8]) -> Option<u32> {
     d.extend_from_slice(stub);
     d.resize(new_raw as usize + raw_size as usize, 0);
     // section header
+    if name.len() > 8 { return None; }
     let mut hdr = [0u8; 40];
-    hdr[..4].copy_from_slice(b".ias");
+    hdr[..name.len()].copy_from_slice(name);
     hdr[8..12].copy_from_slice(&(stub.len() as u32).to_le_bytes());
     hdr[12..16].copy_from_slice(&new_rva.to_le_bytes());
     hdr[16..20].copy_from_slice(&raw_size.to_le_bytes());
@@ -1349,7 +1350,7 @@ fn apply_msgbox_filter(d: &mut Vec<u8>, pe: &Pe) -> Option<usize> {
         let max_end = pe.sections.iter().map(|(_, va, vsz, _, rsz)| va + (*vsz).max(*rsz)).max()?;
         let va = pe.base + align_up(max_end, sec_align);
         let stub = msgbox_filter_stub(va, iat_va);
-        append_stub_section(d, pe, &stub)?
+        append_stub_section(d, pe, b".ias", &stub)?
     };
     for &off in &sites {
         let va = pe.va_of_off(off)?;
@@ -1360,6 +1361,219 @@ fn apply_msgbox_filter(d: &mut Vec<u8>, pe: &Pe) -> Option<usize> {
         d[off + 5] = 0x90;
     }
     Some(sites.len())
+}
+
+// ── ShellExecute URL filter: blocks the "download2.html" page ────────────────
+// When IDM decides the exe is damaged it shows the MessageBox above and then
+// opens https://www.internetdownloadmanager.com/download2.html in the browser.
+// The URL is not stored in the exe (it comes from a runtime string), so match it
+// at call time: wrap every ShellExecute*/ShellExecuteEx* call site (delay-import
+// IAT slots) with a stub that returns success when lpFile contains that URL and
+// tail-jumps through the IAT otherwise. Stubs live in a second ".ias2" section.
+
+fn delay_iat_va(d: &[u8], pe: &Pe, func: &[u8]) -> Option<u32> {
+    let peo = u32_le(d, 0x3c)? as usize;
+    let opt_start = peo + 24;
+    let magic = u16_le(d, opt_start)?;
+    let dd = opt_start + if magic == 0x10b { 96 } else { 112 };
+    let dir_rva = u32_le(d, dd + 13 * 8)?;
+    if dir_rva == 0 { return None; }
+    let mut off = pe.off_of_rva(dir_rva)?;
+    loop {
+        let attrs = u32_le(d, off)?;
+        let name = u32_le(d, off + 4)?;
+        let iat = u32_le(d, off + 12)?;
+        let int_rva = u32_le(d, off + 16)?;
+        if name == 0 && iat == 0 && int_rva == 0 { break; }
+        let (name_rva, iat_rva, int_v) = if attrs & 1 != 0 {
+            (name, iat, int_rva)
+        } else {
+            (name.wrapping_sub(pe.base), iat.wrapping_sub(pe.base), int_rva.wrapping_sub(pe.base))
+        };
+        if name_rva == 0 && int_v == 0 { break; }
+        if int_v != 0 {
+            let mut i = 0u32;
+            loop {
+                let val = u32_le(d, pe.off_of_rva(int_v + i * 4)?)?;
+                if val == 0 { break; }
+                if val & 0x8000_0000 == 0 {
+                    let ent_rva = if attrs & 1 != 0 { val } else { val.wrapping_sub(pe.base) };
+                    if let Some(hint) = pe.off_of_rva(ent_rva) {
+                        if cstr_at(d, hint + 2) == Some(func) {
+                            return Some(pe.base + iat_rva + i * 4);
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        off += 32;
+    }
+    None
+}
+
+// x86 stub for one ShellExecute API: check lpFile for "download2.html"; if it
+// matches return a success value without calling the real API, else tail-jump
+// through the IAT slot. ex = SHELLEXECUTEINFO* argument; wide = UTF-16 string.
+fn url_filter_stub(ex: bool, wide: bool, iat_va: u32, stub_va: u32) -> Vec<u8> {
+    let needle = b"download2.html";
+    let mut c: Vec<u8> = Vec::new();
+    let mut to_pass: Vec<usize> = Vec::new();
+    let mut to_next: Vec<usize> = Vec::new();
+    let jmp_blocked;
+    let to_scan;
+    if ex {
+        c.extend_from_slice(&[0x8B, 0x44, 0x24, 0x04]); // mov eax, [esp+4] (SHELLEXECUTEINFO*)
+    } else {
+        c.extend_from_slice(&[0x8B, 0x44, 0x24, 0x0C]); // mov eax, [esp+12] (lpFile)
+    }
+    c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_pass.push(c.len() - 4);
+    if ex {
+        c.extend_from_slice(&[0x8B, 0x40, 0x10]); // mov eax, [eax+0x10] (lpFile)
+        c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_pass.push(c.len() - 4);
+    }
+    c.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
+    let scan = c.len();
+    if wide {
+        c.extend_from_slice(&[0x0F, 0xB7, 0x02]); // movzx eax, word [edx]
+        c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_pass.push(c.len() - 4);
+        c.extend_from_slice(&[0x66, 0x3D, needle[0], 0x00]); // cmp ax, 'd'
+        c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
+        for (i, &b) in needle.iter().enumerate().skip(1) {
+            c.extend_from_slice(&[0x66, 0x81, 0x7A, (i * 2) as u8]); // cmp word [edx+2i], ch
+            c.extend_from_slice(&(b as u16).to_le_bytes());
+            c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
+        }
+    } else {
+        c.extend_from_slice(&[0x0F, 0xB6, 0x02]); // movzx eax, byte [edx]
+        c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_pass.push(c.len() - 4);
+        c.extend_from_slice(&[0x3C, needle[0]]); // cmp al, 'd'
+        c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
+        for (i, &b) in needle.iter().enumerate().skip(1) {
+            c.extend_from_slice(&[0x80, 0x7A, i as u8, b]); // cmp byte [edx+i], ch
+            c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
+        }
+    }
+    c.extend_from_slice(&[0xEB, 0]); jmp_blocked = c.len() - 1; // jmp blocked
+    let next = c.len();
+    if wide { c.extend_from_slice(&[0x83, 0xC2, 0x02]); } else { c.extend_from_slice(&[0x83, 0xC2, 0x01]); }
+    c.extend_from_slice(&[0xEB, 0]); to_scan = c.len() - 1;      // jmp scan
+    let pass = c.len();
+    let call_off = c.len();
+    c.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00, 0x5A]);   // call .next; pop edx
+    let k = (iat_va as i64) - (stub_va as i64 + call_off as i64 + 5);
+    c.extend_from_slice(&[0x81, 0xC2]);
+    c.extend_from_slice(&(k as i32).to_le_bytes());               // add edx, K
+    c.extend_from_slice(&[0xFF, 0x22]);                          // jmp dword ptr [edx]
+    let blocked = c.len();
+    if ex {
+        c.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x04, 0x00]); // mov eax,1; ret 4
+    } else {
+        c.extend_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC2, 0x18, 0x00]); // mov eax,42; ret 24
+    }
+    for p in to_pass { c[p..p + 4].copy_from_slice(&((pass as i64 - p as i64 - 4) as i32).to_le_bytes()); }
+    for p in to_next { c[p] = (next as i64 - p as i64 - 1) as i8 as u8; }
+    c[jmp_blocked] = (blocked as i64 - jmp_blocked as i64 - 1) as i8 as u8;
+    c[to_scan] = (scan as i64 - to_scan as i64 - 1) as i8 as u8;
+    c
+}
+
+// classify an old stub in .ias2 so it can be rebuilt in place
+fn classify_stub(d: &[u8], pe: &Pe, va: u32) -> Option<(bool, bool)> {
+    let off = pe.off_of_rva(va - pe.base)?;
+    let b = d.get(off..off + 32)?;
+    let ex = b.starts_with(&[0x8B, 0x44, 0x24, 0x04]);
+    let nonex = b.starts_with(&[0x8B, 0x44, 0x24, 0x0C]);
+    if !ex && !nonex { return None; }
+    if b.windows(3).any(|w| w == [0x0F, 0xB7, 0x02]) { Some((ex, true)) }
+    else if b.windows(3).any(|w| w == [0x0F, 0xB6, 0x02]) { Some((ex, false)) }
+    else { None }
+}
+
+fn apply_url_filter(d: &mut Vec<u8>, pe: &Pe) -> Option<usize> {
+    let apis: [(&[u8], bool, bool); 4] = [
+        (b"ShellExecuteExW", true, true),
+        (b"ShellExecuteExA", true, false),
+        (b"ShellExecuteW", false, true),
+        (b"ShellExecuteA", false, false),
+    ];
+    let existing = pe.sections.iter().find(|(n, ..)| &n[..5] == b".ias2")
+        .map(|(_, rva, vsz, raw, rsz)| (pe.base + *rva, *vsz, *raw, *rsz));
+    // sites to wrap: either existing calls into .ias2 (old stub build) or fresh IAT calls
+    let mut sites: Vec<(bool, bool, usize)> = Vec::new();
+    if let Some((lo, vsz, _, _)) = existing {
+        if let Some((toff, tlen)) = pe.span(b".text") {
+            for off in toff..toff + tlen.saturating_sub(5) {
+                if d[off] == 0xE8 {
+                    let rel = i32::from_le_bytes([d[off + 1], d[off + 2], d[off + 3], d[off + 4]]);
+                    if let Some(va) = pe.va_of_off(off) {
+                        let t = (va as i64 + 5 + rel as i64) as u32;
+                        if t >= lo && t < lo + vsz {
+                            if let Some((ex, wide)) = classify_stub(d, pe, t) {
+                                sites.push((ex, wide, off));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if sites.is_empty() { return None; }
+    } else {
+        for (name, ex, wide) in apis {
+            let Some(iat) = delay_iat_va(d, pe, name) else { continue };
+            for off in msgboxw_call_sites(d, pe, iat) { sites.push((ex, wide, off)); }
+        }
+        if sites.is_empty() { return None; }
+    }
+    let total = sites.len();
+    let peo = u32_le(d, 0x3c)? as usize;
+    let opt = u16_le(d, peo + 20)? as usize;
+    let opt_start = peo + 24;
+    let sec_align = u32_le(d, opt_start + 32)?;
+    let stub_va = match &existing {
+        Some((lo, _, _, _)) => *lo,
+        None => {
+            let max_end = pe.sections.iter().map(|(_, va, vsz, _, rsz)| va + (*vsz).max(*rsz)).max()?;
+            pe.base + align_up(max_end, sec_align)
+        }
+    };
+    let mut blob: Vec<u8> = Vec::new();
+    let mut entry: Vec<((bool, bool), u32)> = Vec::new();
+    for (name, ex, wide) in apis {
+        let Some(iat) = delay_iat_va(d, pe, name) else { continue };
+        let sv = stub_va + blob.len() as u32;
+        blob.extend_from_slice(&url_filter_stub(ex, wide, iat, sv));
+        entry.push(((ex, wide), sv));
+    }
+    if let Some((_, _, raw, rsz)) = existing {
+        if blob.len() > rsz as usize { return None; }
+        // rewrite in place and update VirtualSize in the section header
+        let nsec = u16_le(d, peo + 6)? as usize;
+        let mut hdr_pos = peo + 24 + opt;
+        let mut idx = 0usize;
+        while idx < nsec {
+            let mut nm = [0u8; 8];
+            nm.copy_from_slice(d.get(hdr_pos..hdr_pos + 8)?);
+            if &nm[..5] == b".ias2" { break; }
+            hdr_pos += 40;
+            idx += 1;
+        }
+        if idx == nsec { return None; }
+        d[raw as usize..raw as usize + blob.len()].copy_from_slice(&blob);
+        d[hdr_pos + 8..hdr_pos + 12].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+    } else {
+        append_stub_section(d, pe, b".ias2", &blob)?;
+    }
+    for (ex, wide, off) in sites {
+        let Some(sv) = entry.iter().find(|(k, _)| *k == (ex, wide)).map(|(_, v)| *v) else { continue };
+        let va = pe.va_of_off(off)?;
+        neutralize_reloc(d, pe, va - pe.base + 2);
+        let rel = (sv as i64) - (va as i64 + 5);
+        d[off] = 0xE8;
+        d[off + 1..off + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+        d[off + 5] = 0x90;
+    }
+    Some(total)
 }
 
 fn op_patch(st: &AppState) -> Result<String, String> {
@@ -1389,10 +1603,12 @@ fn op_patch(st: &AppState) -> Result<String, String> {
     for &off in &sites { patched[off..off + PATCH_BYTES.len()].copy_from_slice(&PATCH_BYTES); }
     if let Some(off) = damage { patched[off..off + DAMAGE_PATCH.len()].copy_from_slice(&DAMAGE_PATCH); }
     let filter = apply_msgbox_filter(&mut patched, &pe);
+    let url_filter = apply_url_filter(&mut patched, &pe);
     let want_ck = pe_checksum(&patched, ck_off).ok_or("IDMan.exe is not a valid PE image.")?;
     if patched == data && stored_ck == want_ck {
         let f = filter.map(|n| format!(", {n} MessageBoxW sites filtered")).unwrap_or_default();
-        return Ok(format!("IDMan.exe is already patched. ({total} sites: {}){f}", addrs.join(", ")));
+        let u = url_filter.map(|n| format!(", {n} ShellExecute sites filtered")).unwrap_or_default();
+        return Ok(format!("IDMan.exe is already patched. ({total} sites: {}){f}{u}", addrs.join(", ")));
     }
     // only stop IDM when the file is about to change; the hourly guard runs while IDM is open
     let was_running = is_idm_running();
@@ -1403,7 +1619,8 @@ fn op_patch(st: &AppState) -> Result<String, String> {
     std::fs::write(&st.idm_path, &patched).map_err(|e| format!("Write failed: {e}"))?;
     let fixed = if already == total { "checksum repaired, " } else { "" };
     let f = filter.map(|n| format!(", {n} MessageBoxW sites filtered")).unwrap_or_default();
-    let msg = format!("IDMan.exe patched! Nags are disabled ({fixed}{} sites: {}{f}).\n\nOriginal backup: {}", total, addrs.join(", "), bak.display());
+    let u = url_filter.map(|n| format!(", {n} ShellExecute sites filtered")).unwrap_or_default();
+    let msg = format!("IDMan.exe patched! Nags are disabled ({fixed}{} sites: {}{f}{u}).\n\nOriginal backup: {}", total, addrs.join(", "), bak.display());
     if was_running { let _ = Command::new(&st.idm_path).spawn(); }
     Ok(msg)
 }
