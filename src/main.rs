@@ -1526,53 +1526,70 @@ fn delay_iat_va(d: &[u8], pe: &Pe, func: &[u8]) -> Option<u32> {
     None
 }
 
-// x86 stub for one ShellExecute API: check lpFile for "download2.html"; if it
-// matches return a success value without calling the real API, else tail-jump
-// through the IAT slot. ex = SHELLEXECUTEINFO* argument; wide = UTF-16 string.
+// x86 stub for one ShellExecute API: check lpFile and lpParameters for
+// "download2"; if either matches return a success value without calling the
+// real API, else tail-jump through the IAT slot. ex = SHELLEXECUTEINFO*
+// argument; wide = UTF-16 strings.
 fn url_filter_stub(ex: bool, wide: bool, iat_va: u32, stub_va: u32) -> Vec<u8> {
-    let needle = b"download2.html";
+    let needle = b"download2";
     let mut c: Vec<u8> = Vec::new();
     let mut to_pass: Vec<usize> = Vec::new();
-    let mut to_next: Vec<usize> = Vec::new();
-    let jmp_blocked;
-    let to_scan;
+    let mut to_check2: Vec<usize> = Vec::new();
+    let mut to_blocked: Vec<usize> = Vec::new();
+    fn emit_scan(c: &mut Vec<u8>, wide: bool, needle: &[u8], to_end: &mut Vec<usize>, to_blocked: &mut Vec<usize>) {
+        let mut to_next: Vec<usize> = Vec::new();
+        let scan = c.len();
+        if wide {
+            c.extend_from_slice(&[0x0F, 0xB7, 0x02]); // movzx eax, word [edx]
+            c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_end.push(c.len() - 4);
+            c.extend_from_slice(&[0x66, 0x3D, needle[0], 0x00]); // cmp ax, 'd'
+            c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
+            for (i, &b) in needle.iter().enumerate().skip(1) {
+                c.extend_from_slice(&[0x66, 0x81, 0x7A, (i * 2) as u8]); // cmp word [edx+2i], ch
+                c.extend_from_slice(&(b as u16).to_le_bytes());
+                c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
+            }
+        } else {
+            c.extend_from_slice(&[0x0F, 0xB6, 0x02]); // movzx eax, byte [edx]
+            c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_end.push(c.len() - 4);
+            c.extend_from_slice(&[0x3C, needle[0]]); // cmp al, 'd'
+            c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
+            for (i, &b) in needle.iter().enumerate().skip(1) {
+                c.extend_from_slice(&[0x80, 0x7A, i as u8, b]); // cmp byte [edx+i], ch
+                c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
+            }
+        }
+        c.extend_from_slice(&[0xE9, 0, 0, 0, 0]); to_blocked.push(c.len() - 4); // jmp blocked
+        let next = c.len();
+        if wide { c.extend_from_slice(&[0x83, 0xC2, 0x02]); } else { c.extend_from_slice(&[0x83, 0xC2, 0x01]); }
+        c.extend_from_slice(&[0xEB, 0]); let back = c.len() - 1;
+        c[back] = (scan as i64 - back as i64 - 1) as i8 as u8;
+        for p in to_next { c[p] = (next as i64 - p as i64 - 1) as i8 as u8; }
+    }
     if ex {
         c.extend_from_slice(&[0x8B, 0x44, 0x24, 0x04]); // mov eax, [esp+4] (SHELLEXECUTEINFO*)
+        c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_check2.push(c.len() - 4);
+        c.extend_from_slice(&[0x8B, 0x40, 0x10]); // mov eax, [eax+0x10] (lpFile)
     } else {
         c.extend_from_slice(&[0x8B, 0x44, 0x24, 0x0C]); // mov eax, [esp+12] (lpFile)
     }
-    c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_pass.push(c.len() - 4);
-    if ex {
-        c.extend_from_slice(&[0x8B, 0x40, 0x10]); // mov eax, [eax+0x10] (lpFile)
-        c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_pass.push(c.len() - 4);
-    }
+    c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_check2.push(c.len() - 4);
     c.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
-    let scan = c.len();
-    if wide {
-        c.extend_from_slice(&[0x0F, 0xB7, 0x02]); // movzx eax, word [edx]
+    emit_scan(&mut c, wide, needle, &mut to_check2, &mut to_blocked);
+    let check2 = c.len();
+    if ex {
+        c.extend_from_slice(&[0x8B, 0x44, 0x24, 0x04]);
         c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_pass.push(c.len() - 4);
-        c.extend_from_slice(&[0x66, 0x3D, needle[0], 0x00]); // cmp ax, 'd'
-        c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
-        for (i, &b) in needle.iter().enumerate().skip(1) {
-            c.extend_from_slice(&[0x66, 0x81, 0x7A, (i * 2) as u8]); // cmp word [edx+2i], ch
-            c.extend_from_slice(&(b as u16).to_le_bytes());
-            c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
-        }
+        c.extend_from_slice(&[0x8B, 0x40, 0x14]); // mov eax, [eax+0x14] (lpParameters)
     } else {
-        c.extend_from_slice(&[0x0F, 0xB6, 0x02]); // movzx eax, byte [edx]
-        c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_pass.push(c.len() - 4);
-        c.extend_from_slice(&[0x3C, needle[0]]); // cmp al, 'd'
-        c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
-        for (i, &b) in needle.iter().enumerate().skip(1) {
-            c.extend_from_slice(&[0x80, 0x7A, i as u8, b]); // cmp byte [edx+i], ch
-            c.extend_from_slice(&[0x75, 0]); to_next.push(c.len() - 1);
-        }
+        c.extend_from_slice(&[0x8B, 0x44, 0x24, 0x10]); // mov eax, [esp+16] (lpParameters)
     }
-    c.extend_from_slice(&[0xEB, 0]); jmp_blocked = c.len() - 1; // jmp blocked
-    let next = c.len();
-    if wide { c.extend_from_slice(&[0x83, 0xC2, 0x02]); } else { c.extend_from_slice(&[0x83, 0xC2, 0x01]); }
-    c.extend_from_slice(&[0xEB, 0]); to_scan = c.len() - 1;      // jmp scan
+    c.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); to_pass.push(c.len() - 4);
+    c.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
+    emit_scan(&mut c, wide, needle, &mut to_pass, &mut to_blocked);
     let pass = c.len();
+    for p in to_check2 { c[p..p + 4].copy_from_slice(&((check2 as i64 - p as i64 - 4) as i32).to_le_bytes()); }
+    for p in to_pass { c[p..p + 4].copy_from_slice(&((pass as i64 - p as i64 - 4) as i32).to_le_bytes()); }
     let call_off = c.len();
     c.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00, 0x5A]);   // call .next; pop edx
     let k = (iat_va as i64) - (stub_va as i64 + call_off as i64 + 5);
@@ -1580,15 +1597,12 @@ fn url_filter_stub(ex: bool, wide: bool, iat_va: u32, stub_va: u32) -> Vec<u8> {
     c.extend_from_slice(&(k as i32).to_le_bytes());               // add edx, K
     c.extend_from_slice(&[0xFF, 0x22]);                          // jmp dword ptr [edx]
     let blocked = c.len();
+    for p in to_blocked { c[p..p + 4].copy_from_slice(&((blocked as i64 - p as i64 - 4) as i32).to_le_bytes()); }
     if ex {
         c.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x04, 0x00]); // mov eax,1; ret 4
     } else {
         c.extend_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC2, 0x18, 0x00]); // mov eax,42; ret 24
     }
-    for p in to_pass { c[p..p + 4].copy_from_slice(&((pass as i64 - p as i64 - 4) as i32).to_le_bytes()); }
-    for p in to_next { c[p] = (next as i64 - p as i64 - 1) as i8 as u8; }
-    c[jmp_blocked] = (blocked as i64 - jmp_blocked as i64 - 1) as i8 as u8;
-    c[to_scan] = (scan as i64 - to_scan as i64 - 1) as i8 as u8;
     c
 }
 
